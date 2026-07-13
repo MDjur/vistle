@@ -220,7 +220,7 @@ void LayerGrid::createCelltree(Index dims[3]) const
     const Index nelem = getNumElements();
     std::vector<Celltree::AABB> bounds(nelem);
 
-    const Scalar *z = &this->z()[0];
+    const Scalar *z = this->z().data();
     Vector3 gmin = vmax, gmax = vmin;
     for (Index el = 0; el < nelem; ++el) {
         Scalar min[3]{smax, smax, smax};
@@ -301,7 +301,6 @@ Normals::const_ptr LayerGrid::normals() const
 
 void LayerGrid::setNormals(Normals::const_ptr normals)
 {
-    assert(!normals || normals->check(std::cerr));
     d()->normals = normals;
 }
 
@@ -310,7 +309,7 @@ void LayerGrid::setNormals(Normals::const_ptr normals)
 std::pair<Vector3, Vector3> LayerGrid::cellBounds(Index elem) const
 {
     const Scalar smax = std::numeric_limits<Scalar>::max();
-    const Scalar *z = &this->z()[0];
+    const Scalar *z = this->z().data();
     auto cl = cellVertices(elem, m_numDivisions);
     auto n = cellCoordinates(elem, m_numDivisions);
     Vector3 min(m_min[0] + n[0] * m_dist[0], m_min[1] + n[1] * m_dist[1], smax);
@@ -324,7 +323,7 @@ std::pair<Vector3, Vector3> LayerGrid::cellBounds(Index elem) const
 
 std::vector<Vector3> LayerGrid::cellCorners(Index elem) const
 {
-    const Scalar *z = &this->z()[0];
+    const Scalar *z = this->z().data();
     auto n = cellCoordinates(elem, m_numDivisions);
     auto cl = cellVertices(elem, m_numDivisions);
     std::vector<Vector3> corners;
@@ -535,6 +534,10 @@ GridInterface::Interpolator LayerGrid::getInterpolator(Index elem, const Vector3
 
 void LayerGrid::Data::initData()
 {
+    for (int i = 0; i < 2; ++i) {
+        min[i] = 0.;
+        max[i] = 0.;
+    }
     for (int i = 0; i < 3; ++i) {
         indexOffset[i] = 0;
         numDivisions[i] = 0;
@@ -569,6 +572,10 @@ LayerGrid::Data::Data(const LayerGrid::Data &o, const std::string &n): LayerGrid
     initData();
 
     normals = o.normals;
+    for (int c = 0; c < 2; ++c) {
+        min[c] = o.min[c];
+        max[c] = o.max[c];
+    }
     for (int c = 0; c < 3; ++c) {
         indexOffset[c] = o.indexOffset[c];
         numDivisions[c] = o.numDivisions[c];

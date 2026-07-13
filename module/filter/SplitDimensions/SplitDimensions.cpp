@@ -9,8 +9,10 @@
 #include <vistle/core/lines.h>
 #include <vistle/core/points.h>
 #include <vistle/alg/fields.h>
+#include <vistle/alg/objalg.h>
 
 #include "SplitDimensions.h"
+#include "vistle/core/database.h"
 
 using namespace vistle;
 
@@ -21,7 +23,7 @@ SplitDimensions::SplitDimensions(const std::string &name, int moduleID, mpi::com
     p_out[3] = createOutputPort("data_out_3d", "3-dimensional elements of input");
     p_out[2] = createOutputPort("data_out_2d", "2-dimensional elements of input (triangles and quads)");
     p_out[1] = createOutputPort("data_out_1d", "1-dimensional elements of input (bars)");
-    p_out[0] = createOutputPort("data_out_0d", "3-dimensional elements of input (points)");
+    p_out[0] = createOutputPort("data_out_0d", "0-dimensional elements of input (points)");
     for (int i = 0; i < 4; ++i) {
         linkPorts(p_in, p_out[i]);
     }
@@ -30,16 +32,16 @@ SplitDimensions::SplitDimensions(const std::string &name, int moduleID, mpi::com
                               false, Parameter::Boolean);
 }
 
-SplitDimensions::~SplitDimensions()
-{}
-
 bool SplitDimensions::compute(const std::shared_ptr<BlockTask> &task) const
 {
-    DataBase::const_ptr data;
-    StructuredGridBase::const_ptr sgrid;
-    UnstructuredGrid::const_ptr ugrid;
-    ugrid = task->accept<UnstructuredGrid>("data_in");
-    sgrid = task->accept<StructuredGridBase>("data_in");
+    auto container = task->expect<Object>("data_in");
+    if (container->isEmpty()) {
+        return true;
+    }
+    auto split = splitContainerObject(container);
+    DataBase::const_ptr data = split.mapped;
+    auto sgrid = StructuredGridBase::as(split.geometry);
+    auto ugrid = UnstructuredGrid::as(split.geometry);
     if (!ugrid && !sgrid) {
         data = task->expect<DataBase>("data_in");
         if (!data) {
@@ -61,18 +63,18 @@ bool SplitDimensions::compute(const std::shared_ptr<BlockTask> &task) const
         ugrid ? Object::as(ugrid) : std::dynamic_pointer_cast<const Object, const StructuredGridBase>(sgrid);
     assert(grid_in);
 
-    if (data && data->guessMapping(grid_in) != DataBase::Vertex) {
-        sendError("data mapping not per vertex");
-        return true;
+    bool perElement = false;
+    if (data) {
+        perElement = data->guessMapping(grid_in) == DataBase::Element;
     }
 
-    vistle::Points::ptr out0d(new vistle::Points(size_t(0)));
+    vistle::Points::ptr out0d;
     if (isConnected(*p_out[0])) {
         out0d.reset(new vistle::Points(size_t(0)));
     }
 
     vistle::Indexed::ptr out[4];
-    vistle::Lines::ptr out1d(new vistle::Lines(0, 0, 0));
+    vistle::Lines::ptr out1d;
     shm<Index>::array *ocl1 = nullptr, *oel1 = nullptr;
     if (isConnected(*p_out[1])) {
         out1d.reset(new vistle::Lines(0, 0, 0));
@@ -81,7 +83,7 @@ bool SplitDimensions::compute(const std::shared_ptr<BlockTask> &task) const
         oel1 = &out1d->el();
     }
 
-    vistle::Polygons::ptr out2d(new vistle::Polygons(0, 0, 0));
+    vistle::Polygons::ptr out2d;
     shm<Index>::array *ocl2 = nullptr, *oel2 = nullptr;
     if (isConnected(*p_out[2])) {
         out2d.reset(new vistle::Polygons(0, 0, 0));
@@ -90,7 +92,7 @@ bool SplitDimensions::compute(const std::shared_ptr<BlockTask> &task) const
         oel2 = &out2d->el();
     }
 
-    vistle::UnstructuredGrid::ptr out3d(new vistle::UnstructuredGrid(0, 0, 0));
+    vistle::UnstructuredGrid::ptr out3d;
     shm<Index>::array *ocl3 = nullptr, *oel3 = nullptr;
     shm<unsigned char>::array *otl3 = nullptr;
     if (isConnected(*p_out[3])) {
@@ -102,10 +104,12 @@ bool SplitDimensions::compute(const std::shared_ptr<BlockTask> &task) const
     }
 
     VerticesMapping vm[4];
+    ElementMapping em[4];
+    std::vector<Byte> ghost[4];
 
     if (ugrid) {
-        const Index *icl = &ugrid->cl()[0];
-        const Index *iel = &ugrid->el()[0];
+        const Index *icl = ugrid->cl().data();
+        const Index *iel = ugrid->el().data();
 
         Index nelem = ugrid->getNumElements();
         Index npoint = 0;
@@ -116,9 +120,15 @@ bool SplitDimensions::compute(const std::shared_ptr<BlockTask> &task) const
 
             switch (type) {
             case cell::POINT:
-                if (out0d) {
+                if (out0d && !ugrid->isGhost(e)) {
                     Index v = icl[begin];
                     vm[0][v] = npoint++;
+                    out0d->d()->x[0]->push_back(ugrid->x()[v]);
+                    out0d->d()->x[1]->push_back(ugrid->y()[v]);
+                    out0d->d()->x[2]->push_back(ugrid->z()[v]);
+                    if (perElement) {
+                        em[0].push_back(e);
+                    }
                 }
                 break;
             case cell::BAR:
@@ -128,6 +138,9 @@ bool SplitDimensions::compute(const std::shared_ptr<BlockTask> &task) const
                         ocl1->push_back(icl[i]);
                     }
                     oel1->push_back(ocl1->size());
+                    if (perElement) {
+                        em[1].push_back(e);
+                    }
                 }
                 break;
             case cell::TRIANGLE:
@@ -138,6 +151,9 @@ bool SplitDimensions::compute(const std::shared_ptr<BlockTask> &task) const
                         ocl2->push_back(icl[i]);
                     }
                     oel2->push_back(ocl2->size());
+                    if (perElement) {
+                        em[2].push_back(e);
+                    }
                 }
                 break;
             case cell::TETRAHEDRON:
@@ -151,6 +167,9 @@ bool SplitDimensions::compute(const std::shared_ptr<BlockTask> &task) const
                         ocl3->push_back(icl[i]);
                     }
                     oel3->push_back(ocl3->size());
+                    if (perElement) {
+                        em[3].push_back(e);
+                    }
                 }
                 break;
             }
@@ -158,6 +177,13 @@ bool SplitDimensions::compute(const std::shared_ptr<BlockTask> &task) const
     }
 
     if (ugrid) {
+        if (out0d) {
+            renumberVertices(ugrid, out0d, vm[0]);
+            std::cerr << "remapped from " << ugrid->getNumCorners() << " to " << vm[0].size() << " vertices"
+                      << std::endl;
+            out0d->setMeta(grid_in->meta());
+            out0d->copyAttributes(grid_in);
+        }
         for (int d = 1; d <= 3; ++d) {
             if (out[d]) {
                 renumberVertices(ugrid, out[d], vm[d]);
@@ -181,27 +207,45 @@ bool SplitDimensions::compute(const std::shared_ptr<BlockTask> &task) const
 #endif
     }
 
-    for (int d = 1; d <= 3; ++d) {
-        if (!out[d])
+    const bool reuseCoord = p_reuse->getValue();
+    Object::ptr obj;
+    for (int d = 0; d <= 3; ++d) {
+        if (d == 0)
+            obj = out0d;
+        else
+            obj = out[d];
+        if (!obj)
             continue;
+        updateMeta(obj);
         if (!data) {
-            updateMeta(out[d]);
-            task->addObject(p_out[d], out[d]);
-        } else if (vm[d].empty()) {
-            DataBase::ptr dout = data->clone();
-            dout->setGrid(out[d]);
+            task->addObject(p_out[d], obj);
+            continue;
+        }
+
+        DataBase::ptr dout;
+        if (perElement) {
+            dout = remapData(data, em[d]);
+
+            if (dout) {
+                dout->setGrid(obj);
+                dout->setMeta(data->meta());
+                dout->copyAttributes(data);
+            }
+        } else if (reuseCoord && vm[d].empty()) {
+            dout = data->clone();
+            dout->setGrid(obj);
+        } else {
+            dout = remapData(data, vm[d]);
+
+            if (dout) {
+                dout->setGrid(obj);
+                dout->setMeta(data->meta());
+                dout->copyAttributes(data);
+            }
+        }
+        if (dout) {
             updateMeta(dout);
             task->addObject(p_out[d], dout);
-        } else {
-            DataBase::ptr data_obj_out = remapData(data, vm[d]);
-
-            if (data_obj_out) {
-                data_obj_out->setGrid(out[d]);
-                data_obj_out->setMeta(data->meta());
-                data_obj_out->copyAttributes(data);
-                updateMeta(data_obj_out);
-                task->addObject(p_out[d], data_obj_out);
-            }
         }
     }
 
@@ -274,6 +318,28 @@ Quads::ptr SplitDimensions::createSurface(vistle::StructuredGridBase::const_ptr 
     return m_grid_out;
 }
 
+void SplitDimensions::renumberVertices(Coords::const_ptr coords, Points::ptr points, VerticesMapping &vm) const
+{
+    const Scalar *xcoord = coords->x().data();
+    const Scalar *ycoord = coords->y().data();
+    const Scalar *zcoord = coords->z().data();
+    auto &px = points->x();
+    auto &py = points->y();
+    auto &pz = points->z();
+    auto c = vm.size();
+    px.resize(c);
+    py.resize(c);
+    pz.resize(c);
+
+    for (const auto &v: vm) {
+        Index f = v.first;
+        Index s = v.second;
+        px[s] = xcoord[f];
+        py[s] = ycoord[f];
+        pz[s] = zcoord[f];
+    }
+}
+
 void SplitDimensions::renumberVertices(Coords::const_ptr coords, Indexed::ptr poly, VerticesMapping &vm) const
 {
     const bool reuseCoord = p_reuse->getValue();
@@ -294,9 +360,9 @@ void SplitDimensions::renumberVertices(Coords::const_ptr coords, Indexed::ptr po
             }
         }
 
-        const Scalar *xcoord = &coords->x()[0];
-        const Scalar *ycoord = &coords->y()[0];
-        const Scalar *zcoord = &coords->z()[0];
+        const Scalar *xcoord = coords->x().data();
+        const Scalar *ycoord = coords->y().data();
+        const Scalar *zcoord = coords->z().data();
         auto &px = poly->x();
         auto &py = poly->y();
         auto &pz = poly->z();
@@ -334,9 +400,9 @@ void SplitDimensions::renumberVertices(Coords::const_ptr coords, Quads::ptr quad
             }
         }
 
-        const Scalar *xcoord = &coords->x()[0];
-        const Scalar *ycoord = &coords->y()[0];
-        const Scalar *zcoord = &coords->z()[0];
+        const Scalar *xcoord = coords->x().data();
+        const Scalar *ycoord = coords->y().data();
+        const Scalar *zcoord = coords->z().data();
         auto &px = quad->x();
         auto &py = quad->y();
         auto &pz = quad->z();

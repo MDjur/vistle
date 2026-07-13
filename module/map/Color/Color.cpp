@@ -6,14 +6,14 @@
 #include <random>
 #include <map>
 #include <vector>
+#include <vistle/core/rgba.h>
 #include <vistle/core/scalar.h>
 #include <vistle/core/vector.h>
 #include <vistle/core/object.h>
 #include <vistle/core/vec.h>
-#include <vistle/core/texture1d.h>
 #include <vistle/core/coords.h>
+#include <vistle/core/message/colormap.h>
 #include <vistle/util/math.h>
-#include <vistle/module/resultcache.h>
 #include <vistle/alg/objalg.h>
 
 #include "Color.h"
@@ -66,9 +66,24 @@ static const vistle::Float TopographyMin(-8000), TopographyMax(8000);
 
 static const vistle::Integer MaxSteps(0x4000);
 
-ColorMap::ColorMap(const size_t steps): width(steps)
+static void extendRange(vistle::Scalar &min, vistle::Scalar &max)
+{
+    auto absmax = std::max(std::abs(min), std::abs(max));
+    auto minrange = std::numeric_limits<Scalar>::epsilon() * absmax * MaxSteps;
+    if (max - min < minrange) {
+        min -= minrange;
+        max += minrange;
+    }
+}
+
+
+ColorMap::ColorMap(const size_t steps, const std::string &seed): width(steps)
 {
     auto rand = std::minstd_rand0();
+    if (!seed.empty()) {
+        std::seed_seq seedseq(seed.begin(), seed.end());
+        rand.seed(seedseq);
+    }
     auto dist = std::uniform_int_distribution<unsigned short>(0, 0xff);
 
     data.resize(steps * 4);
@@ -170,16 +185,24 @@ Color::Color(const std::string &name, int moduleID, mpi::communicator comm): Mod
 
     m_dataIn = createInputPort("data_in", "field to create colormap for");
     setPortOptional(m_dataIn, true);
-    m_dataOut = createOutputPort("data_out", "field converted to colors");
-    m_colorOut = createOutputPort("color_out", "color map");
-    linkPorts(m_dataIn, m_dataOut);
 
     m_speciesPara = addStringParameter("species", "species attribute of input data", "");
 
     m_minPara = addFloatParameter("min", "minimum value of range to map", 0.0);
     m_maxPara = addFloatParameter("max", "maximum value of range to map", 0.0);
+    m_autoRangePara = addIntParameter("auto_range", "compute range automatically", m_autoRange, Parameter::Boolean);
     m_constrain = addIntParameter("constrain_range", "constrain range for min/max to data", true, Parameter::Boolean);
-#ifndef COLOR_RANDOM
+
+#ifdef COLOR_RANDOM
+    m_randomSeed = addStringParameter("random_seed", "data for seeding pseudo-random number generator", "");
+#else
+    m_stepsPara = addIntParameter("steps", "number of color map steps", 32);
+    m_mapPara = addIntParameter("map", "transfer function name", CoolWarmBrewer, Parameter::Choice);
+    V_ENUM_SET_CHOICES(m_mapPara, TransferFunction);
+    setParameterRange(m_stepsPara, (Integer)1, MaxSteps);
+    m_rgbFile = addStringParameter("rgb_file", " file containing pin rgb values", "", Parameter::ExistingFilename);
+    setParameterReadOnly(m_rgbFile, true);
+
     m_center = addFloatParameter("center", "center of colormap range", 0.5);
     setParameterRange(m_center, 0., 1.);
     m_centerAbsolute = addIntParameter("center_absolute", "absolute value for center", false, Parameter::Boolean);
@@ -188,17 +211,9 @@ Color::Color(const std::string &name, int moduleID, mpi::communicator comm): Mod
 #endif
     m_opacity = addFloatParameter("opacity_factor", "multiplier for opacity", 1.0);
     setParameterRange(m_opacity, 0., 1.);
-#ifndef COLOR_RANDOM
-    m_mapPara = addIntParameter("map", "transfer function name", CoolWarmBrewer, Parameter::Choice);
-    m_rgbFile = addStringParameter("rgb_file", " file containing pin rgb values", "", Parameter::ExistingFilename);
-    V_ENUM_SET_CHOICES(m_mapPara, TransferFunction);
-    m_stepsPara = addIntParameter("steps", "number of color map steps", 32);
-    setParameterRange(m_stepsPara, (Integer)1, MaxSteps);
-#endif
     m_blendWithMaterialPara = addIntParameter("blend_with_material", "use alpha for blending with diffuse material",
                                               false, Parameter::Boolean);
 
-    m_autoRangePara = addIntParameter("auto_range", "compute range automatically", m_autoRange, Parameter::Boolean);
     m_preview = addIntParameter("preview", "use preliminary colormap for showing preview when determining bounds", true,
                                 Parameter::Boolean);
 
@@ -223,8 +238,6 @@ Color::Color(const std::string &name, int moduleID, mpi::communicator comm): Mod
     m_insetOpacity = addFloatParameter("inset_opacity_factor", "multiplier for opacity of inset color", 1.0);
     setParameterRange(m_insetOpacity, 0., 1.);
 #endif
-
-    addResultCache(m_cache);
 
 #ifndef COLOR_RANDOM
     ColorMap::TF pins;
@@ -364,25 +377,25 @@ Color::Color(const std::string &name, int moduleID, mpi::communicator comm): Mod
     updateHaveData();
 }
 
-Color::~Color()
-{}
-
 namespace {
 template<class V>
 void updateMinMax(typename V::const_ptr &v, Scalar &min, Scalar &max)
 {
     auto mmv = v->getMinMax();
-    std::tuple<Scalar, Scalar> mm{mmv.first[0], mmv.second[0]};
-    if (min > std::get<0>(mm))
-        min = std::get<0>(mm);
-    if (max < std::get<1>(mm))
-        max = std::get<1>(mm);
+    if (mmv.first[0] <= mmv.second[0]) {
+        std::tuple<Scalar, Scalar> mm{mmv.first[0], mmv.second[0]};
+        if (min > std::get<0>(mm))
+            min = std::get<0>(mm);
+        if (max < std::get<1>(mm))
+            max = std::get<1>(mm);
+    }
 }
 } // namespace
 
-void Color::getMinMax(vistle::DataBase::const_ptr object, vistle::Scalar &min, vistle::Scalar &max)
+
+std::pair<vistle::Scalar, vistle::Scalar> Color::getMinMax(vistle::DataBase::const_ptr object) const
 {
-    const ssize_t numElements = object->getSize();
+    auto min = std::numeric_limits<Scalar>::max(), max = -std::numeric_limits<Scalar>::max();
 
     if (Vec<Byte>::const_ptr scal = Vec<Byte>::as(object)) {
         updateMinMax<Vec<Byte>>(scal, min, max);
@@ -391,36 +404,60 @@ void Color::getMinMax(vistle::DataBase::const_ptr object, vistle::Scalar &min, v
     } else if (Vec<Scalar>::const_ptr scal = Vec<Scalar>::as(object)) {
         updateMinMax<Vec<Scalar>>(scal, min, max);
     } else if (Vec<Scalar, 3>::const_ptr vec = Vec<Scalar, 3>::as(object)) {
-        const vistle::Scalar *x = &vec->x()[0];
-        const vistle::Scalar *y = &vec->y()[0];
-        const vistle::Scalar *z = &vec->z()[0];
-#ifdef USE_OPENMP
-#pragma omp parallel
-#endif
-        {
-            Scalar tmin = std::numeric_limits<Scalar>::max();
-            Scalar tmax = -std::numeric_limits<Scalar>::max();
-#ifdef USE_OPENMP
-#pragma omp for
-#endif
-            for (ssize_t index = 0; index < numElements; index++) {
-                Scalar v = Vector3(x[index], y[index], z[index]).norm();
-                if (v < tmin)
-                    tmin = v;
-                if (v > tmax)
-                    tmax = v;
-            }
-#ifdef USE_OPENMP
-#pragma omp critical
-#endif
+        const vistle::Scalar *x = vec->x().data();
+        const vistle::Scalar *y = vec->y().data();
+        const vistle::Scalar *z = vec->z().data();
+
+        const auto numElements = object->getSize();
+        auto abs2 = [x, y, z](Index i) {
+            //return Vector3(x[i], y[i], z[i]).squaredNorm();
+            return x[i] * x[i] + y[i] * y[i] + z[i] * z[i];
+        };
+#if 0
+        class It: public std::iterator<std::forward_iterator_tag, Index> {
+            Index i;
+            const vistle::Scalar *x, *y, *z;
+
+        public:
+            It(Index idx, const Scalar *x, const Scalar *y, const Scalar *z): i(idx), x(x), y(y), z(z) {}
+            It &operator=(const It &other)
             {
-                if (tmin < min)
-                    min = tmin;
-                if (tmax > max)
-                    max = tmax;
+                i = other.i;
+                return *this;
             }
+            Scalar operator*() const
+            {
+                return abs2(i);
+            }
+            It &operator++()
+            {
+                ++i;
+                return *this;
+            }
+
+            bool operator==(const It &other) const { return i == other.i; }
+        };
+
+        auto mm = std::minmax_element(It{Index{0}, x, y, z}, It{numElements, x, y, z});
+        min = std::sqrt(*mm.first);
+        max = std::sqrt(*mm.second);
+#else
+        if (numElements > 0) {
+            min = max = Vector3(x[0], y[0], z[0]).squaredNorm();
+            for (Index i = 0; i < numElements; ++i) {
+                Scalar v = abs2(i);
+                if (v < min)
+                    min = v;
+                else if (v > max)
+                    max = v;
+            }
+            min = std::sqrt(min);
+            max = std::sqrt(max);
         }
+#endif
     }
+
+    return {min, max};
 }
 
 void Color::binData(vistle::DataBase::const_ptr object, std::vector<unsigned long> &binsVec)
@@ -432,27 +469,27 @@ void Color::binData(vistle::DataBase::const_ptr object, std::vector<unsigned lon
     unsigned long *bins = binsVec.data();
 
     if (Vec<Byte>::const_ptr scal = Vec<Byte>::as(object)) {
-        const vistle::Byte *x = &scal->x()[0];
+        const vistle::Byte *x = scal->x().data();
         for (ssize_t index = 0; index < numElements; index++) {
             const int bin = clamp<int>((x[index] - m_min) / w * numBins, 0, numBins - 1);
             ++bins[bin];
         }
     } else if (Vec<Index>::const_ptr scal = Vec<Index>::as(object)) {
-        const vistle::Index *x = &scal->x()[0];
+        const vistle::Index *x = scal->x().data();
         for (ssize_t index = 0; index < numElements; index++) {
             const int bin = clamp<int>((x[index] - m_min) / w * numBins, 0, numBins - 1);
             ++bins[bin];
         }
     } else if (Vec<Scalar>::const_ptr scal = Vec<Scalar>::as(object)) {
-        const vistle::Scalar *x = &scal->x()[0];
+        const vistle::Scalar *x = scal->x().data();
         for (ssize_t index = 0; index < numElements; index++) {
             const int bin = clamp<int>((x[index] - m_min) / w * numBins, 0, numBins - 1);
             ++bins[bin];
         }
     } else if (Vec<Scalar, 3>::const_ptr vec = Vec<Scalar, 3>::as(object)) {
-        const vistle::Scalar *x = &vec->x()[0];
-        const vistle::Scalar *y = &vec->y()[0];
-        const vistle::Scalar *z = &vec->z()[0];
+        const vistle::Scalar *x = vec->x().data();
+        const vistle::Scalar *y = vec->y().data();
+        const vistle::Scalar *z = vec->z().data();
         for (ssize_t index = 0; index < numElements; index++) {
             const Scalar v = Vector3(x[index], y[index], z[index]).norm();
             const int bin = clamp<int>((v - m_min) / w * numBins, 0, numBins - 1);
@@ -494,6 +531,8 @@ bool Color::changeParameter(const Parameter *p)
             }
             changeParameters(params);
         }
+        setParameterReadOnly(m_rgbFile, m_mapPara->getValue() != FromFile);
+        newMap = true;
     } else if (p == m_rgbFile && !m_rgbFile->getValue().empty()) {
         auto filename = m_rgbFile->getValue();
         std::fstream file(m_rgbFile->getValue());
@@ -548,18 +587,7 @@ bool Color::changeParameter(const Parameter *p)
     } else
 #endif
         if (p == m_constrain) {
-        if (m_constrain->getValue()) {
-            if (m_dataRangeValid) {
-                auto diff = m_dataMax - m_dataMin;
-                setParameterRange<Float>(m_minPara, m_dataMin - diff * 0.5, m_dataMax);
-                setParameterRange<Float>(m_maxPara, m_dataMin, m_dataMax + diff * 0.5);
-            }
-        } else {
-            setParameterRange<Float>(m_minPara, std::numeric_limits<Scalar>::lowest(),
-                                     std::numeric_limits<Scalar>::max());
-            setParameterRange<Float>(m_maxPara, std::numeric_limits<Scalar>::lowest(),
-                                     std::numeric_limits<Scalar>::max());
-        }
+        updateRangeParameters();
     } else if (p == m_autoRangePara) {
         m_autoRange = m_autoRangePara->getValue();
         newMap = true;
@@ -571,9 +599,11 @@ bool Color::changeParameter(const Parameter *p)
         newMap = true;
     } else if (p == m_minPara) {
         m_min = m_minPara->getValue();
+        //setParameter<Integer>(m_autoRangePara, false);
         newMap = true;
     } else if (p == m_maxPara) {
         m_max = m_maxPara->getValue();
+        //setParameter<Integer>(m_autoRangePara, false);
         newMap = true;
     } else if (p == m_insetRelPara) {
         if (m_insetRelPara->getValue()) {
@@ -604,76 +634,12 @@ bool Color::changeParameter(const Parameter *p)
     return Module::changeParameter(p);
 }
 
-vistle::Texture1D::ptr Color::addTexture(vistle::DataBase::const_ptr object, const vistle::Scalar min,
-                                         const vistle::Scalar max, const ColorMap &cmap)
-{
-    const Scalar invRange = 1.f / (max - min);
-
-    vistle::Texture1D::ptr tex(new vistle::Texture1D(cmap.width, min, max));
-    unsigned char *pix = &tex->pixels()[0];
-    for (size_t index = 0; index < cmap.width * 4; index++)
-        pix[index] = cmap.data[index];
-
-    const ssize_t numElem = object->getSize();
-    tex->coords().resize(numElem);
-    auto tc = tex->coords().data();
-
-    if (Vec<Scalar>::const_ptr f = Vec<Scalar>::as(object)) {
-        const vistle::Scalar *x = &f->x()[0];
-
-#ifdef USE_OPENMP
-#pragma omp parallel for
-#endif
-        for (ssize_t index = 0; index < numElem; index++)
-            tc[index] = (x[index] - min) * invRange;
-    } else if (Vec<Index>::const_ptr f = Vec<Index>::as(object)) {
-        const vistle::Index *x = &f->x()[0];
-
-#ifdef USE_OPENMP
-#pragma omp parallel for
-#endif
-        for (ssize_t index = 0; index < numElem; index++)
-            tc[index] = (x[index] - min) * invRange;
-    } else if (Vec<Byte>::const_ptr f = Vec<Byte>::as(object)) {
-        const vistle::Byte *x = &f->x()[0];
-
-#ifdef USE_OPENMP
-#pragma omp parallel for
-#endif
-        for (ssize_t index = 0; index < numElem; index++)
-            tc[index] = (x[index] - min) * invRange;
-    } else if (Vec<Scalar, 3>::const_ptr f = Vec<Scalar, 3>::as(object)) {
-        const vistle::Scalar *x = &f->x()[0];
-        const vistle::Scalar *y = &f->y()[0];
-        const vistle::Scalar *z = &f->z()[0];
-
-#ifdef USE_OPENMP
-#pragma omp parallel for
-#endif
-        for (ssize_t index = 0; index < numElem; index++) {
-            const Scalar v = Vector3(x[index], y[index], z[index]).norm();
-            tc[index] = (v - min) * invRange;
-        }
-    } else {
-        std::cerr << "Color: cannot handle input of type " << object->getType() << std::endl;
-
-#ifdef USE_OPENMP
-#pragma omp parallel for
-#endif
-        for (ssize_t index = 0; index < numElem; index++) {
-            tc[index] = (index % 2) ? 0. : 1.;
-        }
-    }
-
-    return tex;
-}
-
 void Color::computeMap()
 {
     Scalar op = m_opacity->getValue();
 #ifdef COLOR_RANDOM
     auto steps = std::min(Float(MaxSteps), 1 + std::abs(m_maxPara->getValue() - m_minPara->getValue()));
-    m_colors.reset(new ColorMap(steps));
+    m_colors.reset(new ColorMap(steps, m_randomSeed->getValue()));
     for (size_t i = 0; i < m_colors->width; ++i) {
         m_colors->data[i * 4 + 3] *= op;
     }
@@ -762,6 +728,7 @@ bool Color::prepare()
     m_colorMapSent = false;
     if (m_haveData) {
         m_species.clear();
+        m_sourceId = message::Id::Invalid;
 
         m_dataMin = std::numeric_limits<Scalar>::max();
         m_dataMax = -std::numeric_limits<Scalar>::max();
@@ -770,13 +737,12 @@ bool Color::prepare()
         if (!m_autoRange) {
             m_min = m_minPara->getValue();
             m_max = m_maxPara->getValue();
-            if (m_min == m_max)
-                m_max = m_min + 1.;
         }
     }
     m_reverse = m_min > m_max;
     if (m_reverse)
         std::swap(m_min, m_max);
+    extendRange(m_min, m_max);
     m_inputQueue.clear();
 
     computeMap();
@@ -805,21 +771,21 @@ bool Color::compute()
 
     if (obj && !data) {
         // only grid, no mapped data
-        if (m_dataOut->isConnected()) {
-            Object::ptr nobj;
-            if (auto entry = m_cache.getOrLock(obj->getName(), nobj)) {
-                nobj = obj->clone();
-                updateMeta(nobj);
-                m_cache.storeAndUnlock(entry, nobj);
-            }
-            addObject(m_dataOut, nobj);
-        }
         return true;
     }
 
     assert(data);
 
-    getMinMax(data, m_dataMin, m_dataMax);
+    if (m_autoRange || m_constrain->getValue() || (m_nest && m_autoInsetCenter)) {
+        auto [min, max] = getMinMax(data);
+        if (min <= max) {
+            if (m_dataMin > min)
+                m_dataMin = min;
+            if (m_dataMax < max)
+                m_dataMax = max;
+        }
+    }
+
     bool preview = getIntParameter("preview");
     if (m_autoRange) {
         m_inputQueue.push_back(data);
@@ -836,6 +802,20 @@ bool Color::compute()
     return true;
 }
 
+void Color::updateRangeParameters()
+{
+    if (m_constrain->getValue()) {
+        if (m_dataRangeValid) {
+            auto diff = m_dataMax - m_dataMin;
+            setParameterRange<Float>(m_minPara, m_dataMin - diff * 0.5, m_dataMax);
+            setParameterRange<Float>(m_maxPara, m_dataMin, m_dataMax + diff * 0.5);
+        }
+    } else {
+        setParameterRange<Float>(m_minPara, std::numeric_limits<Scalar>::lowest(), std::numeric_limits<Scalar>::max());
+        setParameterRange<Float>(m_maxPara, std::numeric_limits<Scalar>::lowest(), std::numeric_limits<Scalar>::max());
+    }
+}
+
 bool Color::reduce(int timestep)
 {
     assert(timestep == -1);
@@ -848,14 +828,7 @@ bool Color::reduce(int timestep)
     m_dataMin = boost::mpi::all_reduce(comm(), m_dataMin, boost::mpi::minimum<Scalar>());
     m_dataMax = boost::mpi::all_reduce(comm(), m_dataMax, boost::mpi::maximum<Scalar>());
     m_dataRangeValid = true;
-    if (m_constrain->getValue()) {
-        auto diff = m_dataMax - m_dataMin;
-        setParameterRange<Float>(m_minPara, m_dataMin - diff * 0.5, m_dataMax);
-        setParameterRange<Float>(m_maxPara, m_dataMin, m_dataMax + diff * 0.5);
-    } else {
-        setParameterRange<Float>(m_minPara, std::numeric_limits<Scalar>::lowest(), std::numeric_limits<Scalar>::max());
-        setParameterRange<Float>(m_maxPara, std::numeric_limits<Scalar>::lowest(), std::numeric_limits<Scalar>::max());
-    }
+    updateRangeParameters();
 
     if (m_autoRange) {
         setParameter<Float>(m_minPara, m_dataMin);
@@ -864,11 +837,10 @@ bool Color::reduce(int timestep)
 
     m_min = m_minPara->getValue();
     m_max = m_maxPara->getValue();
-    if (m_min == m_max)
-        m_max = m_min + 1.;
     m_reverse = m_min > m_max;
     if (m_reverse)
         std::swap(m_min, m_max);
+    extendRange(m_min, m_max);
 
     if (m_nest && m_autoInsetCenter) {
         std::vector<unsigned long> bins(getIntParameter("resolution"));
@@ -939,11 +911,6 @@ void Color::updateHaveData()
 
 void Color::connectionAdded(const Port *from, const Port *to)
 {
-    if (from == m_colorOut) {
-        m_colorMapSent = false;
-        sendColorMap();
-    }
-
     if (to == m_dataIn) {
         m_haveData = true;
         updateHaveData();
@@ -961,22 +928,17 @@ void Color::connectionRemoved(const Port *from, const Port *to)
 void Color::process(const DataBase::const_ptr data)
 {
     m_species = data->getAttribute(attribute::Species);
-    sendColorMap();
-
-    if (m_dataOut->isConnected()) {
-        Object::ptr nobj;
-        if (auto entry = m_cache.getOrLock(data->getName(), nobj)) {
-            auto out(addTexture(data, m_min, m_max, *m_colors));
-            out->setGrid(data->grid());
-            out->setMeta(data->meta());
-            out->copyAttributes(data);
-            nobj = out;
-            updateMeta(out);
-            m_cache.storeAndUnlock(entry, nobj);
+    auto source = data->getAttribute(attribute::DataSource);
+    m_sourceId = message::Id::Invalid;
+#ifdef COLORS_BY_SOURCE
+    if (!source.empty()) {
+        m_sourceId = std::stoi(source);
+        if (!message::Id::isModule(m_sourceId)) {
+            m_sourceId = message::Id::Invalid;
         }
-
-        addObject(m_dataOut, nobj);
     }
+#endif
+    sendColorMap();
 }
 
 void Color::sendColorMap()
@@ -989,48 +951,25 @@ void Color::sendColorMap()
     } else {
         m_species = m_speciesPara->getValue();
     }
-    if (!m_species.empty())
-        setItemInfo(m_species);
 
-    if (m_colorOut->isConnected() && !m_species.empty()) {
-#ifdef COLOR_RANDOM
-        vistle::Texture1D::ptr tex(new vistle::Texture1D(m_colors->width, m_min - 0.5, m_max + 0.5));
-#else
-        vistle::Texture1D::ptr tex(new vistle::Texture1D(m_colors->width, m_min, m_max));
-#endif
-        unsigned char *pix = &tex->pixels()[0];
-        for (size_t index = 0; index < m_colors->width * 4; index++)
-            pix[index] = m_colors->data[index];
-        tex->addAttribute(attribute::Species, m_species);
-        if (m_blendWithMaterialPara->getValue())
-            tex->addAttribute(attribute::BlendWithMaterial, "true");
-        updateMeta(tex);
-        addObject(m_colorOut, tex);
-
-        std::stringstream buffer;
-        buffer << tex->getName() << '\n'
-               << m_species << '\n'
-#ifdef COLOR_RANDOM
-               << (m_reverse ? m_max : m_min) - 0.5 << '\n'
-               << (m_reverse ? m_min : m_max) + 0.5 << '\n'
-#else
-               << (m_reverse ? m_max : m_min) << '\n'
-               << (m_reverse ? m_min : m_max) << '\n'
-#endif
-               << m_colors->width << '\n'
-               << '0';
-
-        buffer.precision(4);
-        buffer << std::fixed;
-        for (size_t index = 0; index < m_colors->width * 4; index++)
-            buffer << "\n" << int(pix[index]) / 255.f;
-
-#ifdef ColorMap
-#undef ColorMap
-#endif
-        tex->addAttribute(attribute::ColorMap, buffer.str());
-        tex->addAttribute(attribute::Plugin, "ColorBars");
-
-        m_colorMapSent = true;
+    std::string info;
+    if (message::Id::isModule(m_sourceId)) {
+        info = std::to_string(m_sourceId) + ":";
     }
+    info += m_species;
+    setItemInfo(info);
+
+    if (m_species.empty() && m_sourceId == message::Id::Invalid)
+        return;
+
+    message::Colormap cm(m_species, m_sourceId);
+    cm.setDestId(message::Id::ForBroadcast);
+    extendRange(m_min, m_max);
+    cm.setRange(m_min, m_max);
+    if (m_blendWithMaterialPara->getValue())
+        cm.setBlendWithMaterial(true);
+    message::Colormap::Payload pl(m_colors->width, m_colors->data.data());
+    sendMessageWithPayload(cm, pl);
+
+    m_colorMapSent = true;
 }

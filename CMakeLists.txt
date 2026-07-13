@@ -1,10 +1,10 @@
-cmake_minimum_required(VERSION 3.16 FATAL_ERROR)
+cmake_minimum_required(VERSION 3.16...4.3 FATAL_ERROR)
 
-set(CMAKE_CXX_STANDARD 17)
-set(CMAKE_CXX_STANDARD_REQUIRED 17)
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_C_STANDARD 11)
-set(CMAKE_C_STANDARD_REQUIRED 11)
+set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_C_EXTENSIONS OFF)
 
 project(
@@ -65,6 +65,8 @@ option(VISTLE_TIME_BUILD "Gather build times (Clang/ISPC)" OFF)
 
 option(VISTLE_PROFILE_NVTX "Annotate for Nsight profiler" OFF)
 option(VISTLE_PROFILE_CHROME "Annotate for showing timings in Chrome browser" OFF)
+option(VISTLE_PROFILE_ROCTX "Annotate for rocprof profiler" OFF)
+option(VISTLE_ANNOTATE_EXTRAE "Annotate with Extrae for Paraver" OFF)
 
 option(VISTLE_USE_CUDA "Build with CUDA support" OFF)
 option(VISTLE_USE_KOKKOS "Build with Kokkos support" OFF)
@@ -91,6 +93,7 @@ else()
 endif()
 
 option(VISTLE_INTERNAL_BOOST_MPI "Use internal copy of Boost.MPI" ON)
+option(VISTLE_INTERNAL_EIGEN "Use internal copy of Eigen" ON)
 
 # configure process model
 option(VISTLE_MULTI_PROCESS "use multiple processes communicating via shared memory" ON)
@@ -130,7 +133,7 @@ macro(vistle_find_package package)
     if(pack STREQUAL "COVISE" OR pack STREQUAL "COVER")
         if(NOT "$ENV{COVISEDIR}" STREQUAL "")
             set(CMAKE_MODULE_PATH "$ENV{COVISEDIR}/cmake" ${CMAKE_MODULE_PATH})
-            set(CMAKE_MODULE_PATH "$ENV{COVISEDIR}/share/cmake" ${CMAKE_MODULE_PATH})
+            set(CMAKE_MODULE_PATH "$ENV{COVISEDIR}/share/covise/cmake" ${CMAKE_MODULE_PATH})
         endif()
     endif()
 
@@ -146,8 +149,16 @@ macro(vistle_find_package package)
         endif()
 
         if(APPLE)
+            if(pack STREQUAL "Eigen3")
+                set(hbpack "eigen")
+            endif()
+
             if(pack MATCHES "^OpenMP")
                 set(hbpack "libomp")
+            endif()
+
+            if(pack STREQUAL "Python3")
+                set(hbpack "python@3")
             endif()
 
             if(pack STREQUAL "Python")
@@ -160,6 +171,10 @@ macro(vistle_find_package package)
 
             if(pack STREQUAL "TIFF")
                 set(hbpack "libtiff")
+            endif()
+
+            if(pack STREQUAL "PNG")
+                set(hbpack "libpng")
             endif()
 
             if(pack STREQUAL "JPEGTURBO")
@@ -360,6 +375,7 @@ if(NOT VISTLE_GUI_ONLY)
         endif()
         if(Kokkos_ENABLE_CUDA)
             set(VISTLE_CUDA_ENABLED TRUE)
+            set(VISTLE_USE_SEPARABLE_COMPILATION FALSE)
         endif()
         if(Kokkos_ENABLE_OPENMP)
             if(NOT VISTLE_USE_OPENMP)
@@ -378,7 +394,25 @@ if(NOT VISTLE_GUI_ONLY)
             enable_language(CUDA)
 
             if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
-                set(CMAKE_CUDA_ARCHITECTURES 60) # be compatible with P6000/GP100
+                if(CUDAToolkit_VERSION_MAJOR GREATER 12)
+                    set(CMAKE_CUDA_ARCHITECTURES 75) # Turing
+                else()
+                    set(CMAKE_CUDA_ARCHITECTURES 60) # be compatible with P6000/GP100
+                endif()
+            endif()
+
+            if(CMAKE_CUDA_ARCHITECTURES GREATER 85)
+                set(Viskores_CUDA_Architecture "ampere")
+            elseif(CMAKE_CUDA_ARCHITECTURES GREATER 79)
+                set(Viskores_CUDA_Architecture "ampere")
+            elseif(CMAKE_CUDA_ARCHITECTURES GREATER 74)
+                set(Viskores_CUDA_Architecture "turing")
+            elseif(CMAKE_CUDA_ARCHITECTURES GREATER 69)
+                set(Viskores_CUDA_Architecture "volta")
+            elseif(CMAKE_CUDA_ARCHITECTURES GREATER 59)
+                set(Viskores_CUDA_Architecture "pascal")
+            else()
+                set(Viskores_CUDA_Architecture "all")
             endif()
 
             add_definitions(-DVISTLE_USE_CUDA)
@@ -391,10 +425,6 @@ if(NOT VISTLE_GUI_ONLY)
 
     if(VISTLE_USE_OPENMP)
         vistle_find_package(OpenMP 3.0 COMPONENTS CXX)
-
-        if(OPENMP_FOUND)
-            find_library(LIBOMP omp)
-        endif()
     endif()
 
     if(NOT OPENMP_FOUND)
@@ -417,10 +447,10 @@ if(NOT VISTLE_GUI_ONLY)
         endif()
     endif()
 
-    set(Python_FIND_FRAMEWORK LAST)
-    vistle_find_package(Python COMPONENTS Interpreter Development REQUIRED)
-    if(Python_FOUND)
-        message("Found Python version ${Python_VERSION}")
+    set(Python3_FIND_FRAMEWORK LAST)
+    vistle_find_package(Python3 COMPONENTS Interpreter Development REQUIRED)
+    if(Python3_FOUND)
+        message("Found Python version ${Python3_VERSION}")
     endif()
 
     # vistle_find_package(IceT REQUIRED)
@@ -429,6 +459,7 @@ if(NOT VISTLE_GUI_ONLY)
     set(ICET_MPI_LIBS "IceTMPI")
     set(ICET_FOUND TRUE)
 
+    vistle_find_package(anari 0.15.0 CONFIG)
 endif(NOT VISTLE_GUI_ONLY)
 
 set(ASAN_COMPILE_FLAGS "")
@@ -460,12 +491,11 @@ if(VISTLE_SANITIZE_THREAD
     set(ASAN_COMPILE_FLAGS "${ASAN_COMPILE_FLAGS} -fPIC")
 
     # set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -pie")
+    set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} ${ASAN_COMPILE_FLAGS}")
+    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} ${ASAN_COMPILE_FLAGS}")
+    set(CMAKE_C_LINK_FLAGS "${CMAKE_C_LINK_FLAGS} ${ASAN_LINK_FLAGS}")
+    set(CMAKE_CXX_LINK_FLAGS "${CMAKE_CXX_LINK_FLAGS} ${ASAN_LINK_FLAGS}")
 endif()
-
-set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} ${ASAN_COMPILE_FLAGS}")
-set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} ${ASAN_COMPILE_FLAGS}")
-set(CMAKE_C_LINK_FLAGS "${CMAKE_C_LINK_FLAGS} ${ASAN_LINK_FLAGS}")
-set(CMAKE_CXX_LINK_FLAGS "${CMAKE_CXX_LINK_FLAGS} ${ASAN_LINK_FLAGS}")
 
 if(WIN32)
     set(BOOST_OPT zlib)
@@ -475,7 +505,7 @@ else()
 endif()
 
 if(NOT VISTLE_GUI_ONLY)
-    set(BOOST_OPT ${BOOST_OPT} iostreams locale)
+    set(BOOST_OPT ${BOOST_OPT} iostreams)
 endif()
 
 if(VISTLE_INTERNAL_BOOST_MPI)
@@ -502,12 +532,13 @@ if(APPLE)
     add_definitions(-DBOOST_INTERPROCESS_POSIX_PROCESS_SHARED)
 endif()
 
+vistle_find_package(Boost 1.75 OPTIONAL_COMPONENTS system QUIET)
+
 vistle_find_package(
     Boost
-    1.66
+    1.75
     REQUIRED
     COMPONENTS
-    system
     serialization
     program_options
     date_time
@@ -516,9 +547,17 @@ vistle_find_package(
     thread
     regex
     timer
+    locale
     ${BOOST_REQ}
     OPTIONAL_COMPONENTS
     ${BOOST_OPT})
+if(NOT TARGET Boost::system)
+    add_library(Boost::system ALIAS Boost::boost)
+endif()
+
+if(NOT VISTLE_INTERNAL_EIGEN)
+    vistle_find_package(Eigen3 CONFIG REQUIRED)
+endif()
 
 if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
     set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -Wno-unused-command-line-argument")
@@ -529,16 +568,20 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
         set(CMAKE_POSITION_INDEPENDENT_CODE TRUE)
     endif()
 elseif(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
-    set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -std=c99")
-
     if(NOT ${BUILD_SHARED_LIBS})
         # for linking the libraries into plugins
         set(CMAKE_POSITION_INDEPENDENT_CODE TRUE)
     endif()
 
-    if(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64" AND CMAKE_CXX_COMPILER_VERSION MATCHES "^11")
-        # silence "note: parameter passing for argument of type ‘viskores::Vec<double, 2>’ when C++17 is enabled changed to match C++14 in GCC 10.1"
-        set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Wno-psabi")
+    if(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64")
+        if(CMAKE_CXX_COMPILER_VERSION MATCHES "^11"
+           OR CMAKE_CXX_COMPILER_VERSION MATCHES "^12"
+           OR CMAKE_CXX_COMPILER_VERSION MATCHES "^13"
+           OR CMAKE_CXX_COMPILER_VERSION MATCHES "^14"
+           OR CMAKE_CXX_COMPILER_VERSION MATCHES "^15")
+            # silence "note: parameter passing for argument of type ‘viskores::Vec<double, 2>’ when C++17 is enabled changed to match C++14 in GCC 10.1"
+            set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Wno-psabi")
+        endif()
     endif()
 elseif(CMAKE_CXX_COMPILER_ID STREQUAL "Intel")
 
@@ -587,7 +630,9 @@ if(NOT VISTLE_GUI_ONLY)
         endif()
         if(NOT VISTLE_MULTI_PROCESS)
             message(WARNING "Using dummy MPI implementation that is not thread-safe, thus resorting to multi-process configuration")
-            set(VISTLE_MULTI_PROCESS TRUE)
+            set(VISTLE_MULTI_PROCESS
+                TRUE
+                CACHE STRING "" FORCE)
         endif()
     endif()
 
@@ -721,7 +766,7 @@ macro(vistle_add_library targetname visibility)
            AND NOT "${targetname}" STREQUAL "simV2runtime_ser")
             message(WARNING " missing prefix for " ${targetname}": vistle libraries must be prefixed with vistle_")
         endif()
-    elseif() # change the vistle_libname to vistle::libname in exported target
+    else() # change the vistle_libname to vistle::libname in exported target
         string(REPLACE "vistle_" "" target_suffix ${targetname})
         set_target_properties(${targetname} PROPERTIES EXPORT_NAME ${target_suffix})
         add_library(vistle::${target_suffix} ALIAS ${targetname})
@@ -867,27 +912,6 @@ enable_testing()
 
 set_property(GLOBAL PROPERTY USE_FOLDERS ON)
 
-macro(USE_OPENMP)
-    if(VISTLE_USE_OPENMP AND OPENMP_FOUND)
-        set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} ${OpenMP_C_FLAGS}")
-        set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} ${OpenMP_CXX_FLAGS}")
-        set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} ${OpenMP_C_FLAGS}")
-        set(CMAKE_SHARED_LINKER_FLAGS "${CMAKE_SHARED_LINKER_FLAGS} ${OpenMP_C_FLAGS}")
-
-        if(${CMAKE_CXX_COMPILER_ID} STREQUAL "AppleClang")
-            set(USE_LIBOMP TRUE)
-
-            if(LIBOMP)
-                set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} ${LIBOMP}")
-                set(CMAKE_SHARED_LINKER_FLAGS "${CMAKE_SHARED_LINKER_FLAGS} ${LIBOMP}")
-            endif()
-        endif()
-    elseif(${CMAKE_CXX_COMPILER_ID} MATCHES "Clang" OR ${CMAKE_CXX_COMPILER_ID} STREQUAL "GNU")
-        set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -Wno-unknown-pragmas")
-        set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Wno-unknown-pragmas")
-    endif()
-endmacro(USE_OPENMP)
-
 macro(vistle_add_executable targetname)
     add_executable(${targetname} ${ARGN})
     set_target_properties(${targetname} PROPERTIES FOLDER "Executables")
@@ -995,7 +1019,7 @@ if(NOT "${CMAKE_SYSTEM_NAME}" STREQUAL "Emscripten")
 
         # target_compile_definitions(${targetname} PRIVATE MODULE_DESCRIPTION="${description}")
         set_target_properties(${targetname} PROPERTIES FOLDER "Modules")
-        target_link_libraries(${targetname} ${Boost_LIBRARIES} MPI::MPI_CXX vistle_module ${BOOST_MPI} vistle_config)
+        target_link_libraries(${targetname} PRIVATE ${Boost_LIBRARIES} MPI::MPI_CXX vistle_module ${BOOST_MPI} vistle_config)
 
         if(USE_LIBOMP AND LIBOMP)
             # message("Linking ${targetname} against libomp: ${LIBOMP}")
@@ -1022,11 +1046,14 @@ if(NOT "${CMAKE_SYSTEM_NAME}" STREQUAL "Emscripten")
         list(REMOVE_ITEM SOURCES "DEVICE_SOURCES")
         add_module(${targetname} ${description} ${SOURCES})
         if(IDX GREATER_EQUAL 0)
-            list(SUBLIST SOURCES ${IDX} -1 DEVSOURCES)
-            viskores_add_target_information(${targetname} MODIFY_CUDA_FLAGS DEVICE_SOURCES ${DEVSOURCES})
+            target_link_libraries(${targetname} PRIVATE vistle::viskores_worklet)
+            if(VISTLE_CUDA_ENABLED AND IDX GREATER_EQUAL 0)
+                list(SUBLIST SOURCES ${IDX} -1 DEVSOURCES)
+                viskores_add_target_information(${targetname} MODIFY_CUDA_FLAGS DEVICE_SOURCES ${DEVSOURCES})
+            endif()
         endif()
-        target_link_libraries(${targetname} vistle_viskores viskores::cont viskores::filter)
-        if(VISTLE_USE_CUDA AND VISTLE_USE_SEPARABLE_COMPILATION)
+        target_link_libraries(${targetname} PRIVATE vistle_viskores vistle::viskores_filter)
+        if(VISTLE_CUDA_ENABLED AND VISTLE_USE_SEPARABLE_COMPILATION)
             set_target_properties(${targetname} PROPERTIES CUDA_SEPARABLE_COMPILATION ON)
         endif()
     endmacro(add_vtkm_module)
@@ -1037,12 +1064,21 @@ set(CMAKE_CXX_VISIBILITY_PRESET hidden)
 
 set(VISTLE_SHARED_LINKER_FLAGS "${CMAKE_SHARED_LINKER_FLAGS}")
 
-if(${CMAKE_CXX_COMPILER_ID} MATCHES "Clang")
-    if(VISTLE_COLOR_DIAGNOSTICS)
-        set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -fcolor-diagnostics")
-        set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -fcolor-diagnostics")
+if(VISTLE_COLOR_DIAGNOSTICS)
+    if(${CMAKE_C_COMPILER_ID} MATCHES "Clang")
+        add_compile_options($<$<COMPILE_LANGUAGE:C>:-fcolor-diagnostics>)
+    elseif(${CMAKE_C_COMPILER_ID} STREQUAL "GNU")
+        add_compile_options($<$<COMPILE_LANGUAGE:C>:-fdiagnostics-color=always>)
     endif()
 
+    if(${CMAKE_CXX_COMPILER_ID} MATCHES "Clang")
+        add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-fcolor-diagnostics>)
+    elseif(${CMAKE_CXX_COMPILER_ID} STREQUAL "GNU")
+        add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-fdiagnostics-color=always>)
+    endif()
+endif()
+
+if(${CMAKE_CXX_COMPILER_ID} MATCHES "Clang")
     if(VISTLE_TIME_BUILD)
         add_compile_options("-ftime-trace")
     endif()
@@ -1063,11 +1099,6 @@ if(${CMAKE_CXX_COMPILER_ID} MATCHES "Clang")
         # set(CMAKE_SHARED_LINKER_FLAGS "${CMAKE_SHARED_LINKER_FLAGS} -Wl,-undefined,error")
     endif()
 elseif(${CMAKE_CXX_COMPILER_ID} STREQUAL "GNU")
-    if(VISTLE_COLOR_DIAGNOSTICS)
-        add_compile_options($<$<COMPILE_LANGUAGE:C>:-fdiagnostics-color=always>)
-        add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-fdiagnostics-color=always>)
-    endif()
-
     if(VISTLE_PEDANTIC_ERRORS)
         add_compile_options($<$<COMPILE_LANGUAGE:C>:-pedantic-errors>)
         add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-pedantic-errors>)
@@ -1130,6 +1161,7 @@ endif()
 
 vistle_find_package(PkgConfig)
 vistle_find_package(ZSTD)
+vistle_find_package(LZ4)
 
 set(SZ3_FOUND FALSE)
 set(USE_SZ3 FALSE)
@@ -1145,8 +1177,7 @@ else()
     set(USE_SZ3 TRUE)
 endif()
 
-set(BIGWHOOP_INCLUDE_DIRS
-    "${PROJECT_SOURCE_DIR}/lib/3rdparty/BigWhoop/include/library/private;${PROJECT_SOURCE_DIR}/lib/3rdparty/BigWhoop/include/library/public")
+set(BIGWHOOP_INCLUDE_DIRS "${PROJECT_BINARY_DIR}/lib/3rdparty/BigWhoop/include/library/public")
 
 set(OpenGL_GL_PREFERENCE LEGACY)
 vistle_find_package(OpenGL)
@@ -1168,20 +1199,6 @@ if(WIN32 AND Xdmf_FOUND)
         unset(Xdmf_FOUND)
     endif()
 endif()
-
-vistle_find_package(
-    VTK
-    5.0
-    COMPONENTS
-    vtkCommonDataModel
-    vtkIOXML
-    vtkIOLegacy
-    # vtkCommonCore
-    # vtkFiltersCore
-    # vtkImagingCore
-    # vtkCommonExecutionModel
-    NO_MODULE
-    QUIET)
 
 option(VISTLE_64BIT_INDICES "use 64-bit integers for array indices" OFF)
 option(VISTLE_DOUBLE_PRECISION "use double instead of float for coordinates and data arrays" OFF)
@@ -1209,6 +1226,11 @@ if(NOT VISTLE_INTERNAL_VISKORES)
     add_subdirectory(cmake/Modules/viskores)
 endif()
 
+if(VISTLE_ANNOTATE_EXTRAE)
+    vistle_find_package(Extrae REQUIRED)
+    target_compile_definitions(Extrae::mpitrace INTERFACE USE_EXTRAE)
+endif()
+
 # configure data-type sizes
 if(VISTLE_64BIT_INDICES)
     add_definitions(-DVISTLE_INDEX_64BIT)
@@ -1222,7 +1244,20 @@ set(LIBRARY_OUTPUT_PATH ${PROJECT_BINARY_DIR}/lib)
 set(EXECUTABLE_OUTPUT_PATH ${PROJECT_BINARY_DIR}/bin)
 set(COVISEDESTDIR ${PROJECT_BINARY_DIR})
 
-add_subdirectory(lib)
+add_subdirectory(lib/3rdparty)
+
+# find after building Viskores, in order to reduce interaction between Viskores that might be included with VTK
+vistle_find_package(
+    VTK
+    5.0
+    COMPONENTS
+    vtkCommonDataModel
+    vtkIOXML
+    vtkIOHDF
+    vtkIOLegacy
+    NO_MODULE)
+
+add_subdirectory(lib/vistle)
 add_subdirectory(module)
 add_subdirectory(app) # has to come after module subdirectory for static module registration
 add_subdirectory(test)
@@ -1230,6 +1265,9 @@ add_subdirectory(bin)
 
 write_category_descriptions(${CATEGORY_DESCRIPTION_FILE})
 configure_documentation()
+
+install(DIRECTORY example DESTINATION share/vistle)
+install(DIRECTORY workflow/tutorial DESTINATION share/vistle/workflow)
 
 include(FeatureSummary)
 feature_summary(WHAT ALL)

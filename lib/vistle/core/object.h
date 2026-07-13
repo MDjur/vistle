@@ -92,7 +92,7 @@ public:
         EMPTY = 1,
         PLACEHOLDER = 11,
 
-        TEXTURE1D = 16,
+        //TEXTURE1D = 16,
 
         POINTS = 18,
         LINES = 20,
@@ -114,6 +114,7 @@ public:
     };
 
     static const char *toString(Type v);
+    static int toNativeVecType(int type);
 
     virtual ~Object();
 
@@ -617,7 +618,6 @@ private: \
             ar.setCurrentObject(Object::m_data); \
         ar.registerObjectNameTranslation(name, getName()); \
         d()->template serialize<Archive>(ar); \
-        assert(type == Object::getType()); \
     }
 
 #define V_OBJECT_IMPL_SAVE(ObjType) \
@@ -635,7 +635,7 @@ private: \
     V_OBJECT_IMPL_LOAD(ObjType) \
     V_OBJECT_IMPL_SAVE(ObjType)
 
-void V_COREEXPORT registerTypes();
+void V_COREEXPORT initializeTypes();
 
 V_ENUM_OUTPUT_OP(Type, Object)
 

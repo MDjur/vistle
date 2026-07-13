@@ -96,7 +96,7 @@
      <x>0</x>
      <y>0</y>
      <width>857</width>
-     <height>24</height>
+     <height>30</height>
     </rect>
    </property>
    <widget class="QMenu" name="menuHello_World">
@@ -133,8 +133,6 @@
      <string>Help</string>
     </property>
     <addaction name="actionAbout"/>
-    <addaction name="actionAbout_License"/>
-    <addaction name="actionAbout_Icons"/>
     <addaction name="actionAbout_Qt"/>
    </widget>
    <widget class="QMenu" name="menuModules">
@@ -148,7 +146,8 @@
     <addaction name="actionSelectSources"/>
     <addaction name="actionSelectSinks"/>
     <addaction name="separator"/>
-    <addaction name="actionExecute"/>
+    <addaction name="actionExecuteChanged"/>
+    <addaction name="actionExecuteWorkflow"/>
    </widget>
    <addaction name="menuHello_World"/>
    <addaction name="menuEdit"/>
@@ -222,8 +221,8 @@
    <addaction name="actionSelect_All"/>
    <addaction name="actionDelete"/>
    <addaction name="separator"/>
-   <addaction name="actionViewOrig"/>
    <addaction name="actionViewAll"/>
+   <addaction name="actionViewOrig"/>
    <addaction name="actionArrange"/>
   </widget>
   <widget class="QDockWidget" name="modulesDock">
@@ -407,11 +406,7 @@
     <string>Connect to Vistle</string>
    </property>
   </action>
-  <action name="actionExecute">
-   <property name="icon">
-    <iconset resource="gui.qrc">
-     <normaloff>:/icons/execute.svg</normaloff>:/icons/execute.svg</iconset>
-   </property>
+  <action name="actionExecuteWorkflow">
    <property name="text">
     <string>&amp;Execute Workflow</string>
    </property>
@@ -445,28 +440,6 @@
    </property>
    <property name="menuRole">
     <enum>QAction::MenuRole::AboutRole</enum>
-   </property>
-  </action>
-  <action name="actionAbout_License">
-   <property name="icon">
-    <iconset theme="QIcon::ThemeIcon::HelpAbout"/>
-   </property>
-   <property name="text">
-    <string>License</string>
-   </property>
-   <property name="menuRole">
-    <enum>QAction::MenuRole::ApplicationSpecificRole</enum>
-   </property>
-  </action>
-  <action name="actionAbout_Icons">
-   <property name="icon">
-    <iconset theme="QIcon::ThemeIcon::HelpAbout"/>
-   </property>
-   <property name="text">
-    <string>About Icons</string>
-   </property>
-   <property name="menuRole">
-    <enum>QAction::MenuRole::ApplicationSpecificRole</enum>
    </property>
   </action>
   <action name="actionAbout_Qt">
@@ -600,6 +573,36 @@
    </property>
    <property name="toolTip">
     <string>Open existing workflow on GUI</string>
+   </property>
+  </action>
+  <action name="actionExecuteChanged">
+   <property name="icon">
+    <iconset resource="gui.qrc">
+     <normaloff>:/icons/execute.svg</normaloff>:/icons/execute.svg</iconset>
+   </property>
+   <property name="text">
+    <string>&amp;Execute Changed</string>
+   </property>
+   <property name="toolTip">
+    <string>Execute all modules with pending parameter changes</string>
+   </property>
+   <property name="shortcutVisibleInContextMenu">
+    <bool>true</bool>
+   </property>
+  </action>
+  <action name="actionExecute">
+   <property name="icon">
+    <iconset resource="gui.qrc">
+     <normaloff>:/icons/execute.svg</normaloff>:/icons/execute.svg</iconset>
+   </property>
+   <property name="text">
+    <string>&amp;Execute</string>
+   </property>
+   <property name="toolTip">
+    <string>Execute all modules with pending parameter changes</string>
+   </property>
+   <property name="shortcutVisibleInContextMenu">
+    <bool>true</bool>
    </property>
   </action>
  </widget>

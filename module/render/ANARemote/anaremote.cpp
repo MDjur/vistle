@@ -1,6 +1,5 @@
 
 #include <vistle/renderer/renderer.h>
-#include <vistle/core/texture1d.h>
 #include <vistle/core/message.h>
 #include <cassert>
 
@@ -12,6 +11,8 @@
 #define ANARI_EXTENSION_UTILITY_IMPL
 #include <anari/anari_cpp.hpp>
 #include <anari/anari_cpp/ext/std.h>
+
+#include <viskores/interop/anari/ANARILoadDevice.h>
 
 #include "anarirenderobject.h"
 #include "projection.h"
@@ -60,8 +61,8 @@ public:
     bool m_linearDepth = false;
 
     // colormaps
-    bool addColorMap(const std::string &species, vistle::Object::const_ptr texture) override;
-    bool removeColorMap(const std::string &species) override;
+    bool addColorMap(const vistle::message::Colormap &cm, std::vector<vistle::RGBA> &rgba) override;
+    bool removeColorMap(const std::string &species, int sourceModule) override;
 
     // object lifetime management
     std::shared_ptr<RenderObject> addObject(int sender, const std::string &senderPort,
@@ -73,7 +74,7 @@ public:
 
     std::vector<std::shared_ptr<AnariRenderObject>> static_geometry;
     std::vector<std::vector<std::shared_ptr<AnariRenderObject>>> anim_geometry;
-    std::map<std::string, AnariColorMap> m_colormaps;
+    std::map<vistle::ColorMapKey, AnariColorMap> m_colormaps;
 
     int m_timestep = -1;
     bool m_modified = false;
@@ -83,9 +84,7 @@ public:
     void statusFunc(ANARIDevice device, ANARIObject source, ANARIDataType sourceType, ANARIStatusSeverity severity,
                     ANARIStatusCode code, const char *message) const;
 
-    anari::Library m_wrapperLibrary = nullptr; // debug wrapper
     anari::Device m_wrapperDevice = nullptr;
-    anari::Library m_library = nullptr;
     anari::Device m_nestedDevice = nullptr;
     anari::Device m_device = nullptr; // device to send commands to: m_wrapperDevice for debug, m_nestedDevice otherwise
     anari::Renderer m_renderer = nullptr;
@@ -141,8 +140,9 @@ Anari::Anari(const std::string &name, int moduleId, mpi::communicator comm)
     m_pointSizeParam = addFloatParameter("point_size", "size of points", AnariRenderObject::pointSize);
     setParameterRange(m_pointSizeParam, (Float)0, (Float)1e6);
 
-    m_libraryParam = addStringParameter("library", "ANARI renderer library", "helide", Parameter::Choice);
-    setParameterChoices(m_libraryParam, {"sink", "environment", "helide", "ospray", "visrtx", "visgl", "visionaray"});
+    m_libraryParam = addStringParameter("library", "ANARI renderer library", "viskores", Parameter::Choice);
+    setParameterChoices(m_libraryParam,
+                        {"sink", "environment", "viskores", "helide", "ospray", "visrtx", "visgl", "visionaray"});
 
     m_rendererParam = addStringParameter("renderer", "ANARI renderer type", "default", Parameter::Choice);
     setParameterChoices(m_rendererParam, {"default"});
@@ -156,16 +156,12 @@ Anari::Anari(const std::string &name, int moduleId, mpi::communicator comm)
 Anari::~Anari()
 {
     unloadAnari();
-    anari::unloadLibrary(m_wrapperLibrary);
-    m_wrapperLibrary = nullptr;
 }
 
 void Anari::prepareQuit()
 {
     removeAllObjects();
     unloadAnari();
-    anari::unloadLibrary(m_wrapperLibrary);
-    m_wrapperLibrary = nullptr;
 
     Renderer::prepareQuit();
 }
@@ -186,29 +182,33 @@ void Anari::connectionRemoved(const Port *from, const Port *to)
     Renderer::connectionRemoved(from, to);
 }
 
-bool Anari::addColorMap(const std::string &species, Object::const_ptr cmaptex)
+bool Anari::addColorMap(const vistle::message::Colormap &cm, std::vector<vistle::RGBA> &rgba)
 {
-    bool addedOrChanged = m_colormaps.find(species) != m_colormaps.end();
-    auto &cmap = m_colormaps[species];
+    std::string species = cm.species();
+    ColorMapKey key(species, cm.source());
+    bool addedOrChanged = m_colormaps.find(key) != m_colormaps.end();
+    auto &cmap = m_colormaps[key];
     cmap.species = species;
-    if (auto texture = Texture1D::as(cmaptex)) {
-        if (cmap.tex != texture) {
-            cmap.tex = texture;
-            addedOrChanged = true;
-        }
-    }
+    cmap.min = cm.min();
+    cmap.max = cm.max();
+    cmap.blendWithMaterial = cm.blendWithMaterial();
+    cmap.rgba.resize(rgba.size());
+    std::copy(rgba.begin(), rgba.end(), cmap.rgba.begin());
+    addedOrChanged = true;
     if (addedOrChanged) {
-        CERR << "add or change colormap, species=" << species << ", have tex=" << (cmaptex ? "yes" : "no") << std::endl;
+        CERR << "add or change colormap, species=" << species << ", have tex=" << (cmap.rgba.empty() ? "no" : "yes")
+             << std::endl;
         cmap.create(m_device);
         m_renderManager.setModified();
     }
     return true;
 }
 
-bool Anari::removeColorMap(const std::string &species)
+bool Anari::removeColorMap(const std::string &species, int sourceModule)
 {
-    CERR << "removing colormap " << species << std::endl;
-    auto it = m_colormaps.find(species);
+    CERR << "removing colormap " << sourceModule << ":" << species << std::endl;
+    ColorMapKey key(species, sourceModule);
+    auto it = m_colormaps.find(key);
     if (it == m_colormaps.end())
         return false;
 
@@ -237,6 +237,7 @@ std::vector<std::string> Anari::getRendererTypes(anari::Library lib, anari::Devi
         const char **deviceSubtypes = anariGetDeviceSubtypes(lib);
         if (deviceSubtypes != nullptr) {
             while (const char *dstype = *deviceSubtypes++) {
+                (void)dstype;
                 const char **rendererTypes = anariGetObjectSubtypes(dev, ANARI_RENDERER);
                 while (rendererTypes && *rendererTypes) {
                     const char *rendererType = *rendererTypes++;
@@ -294,11 +295,15 @@ void Anari::releaseDevice(anari::Device dev)
         }
         m_cameras.clear();
 
-        anari::release(dev, m_renderer);
-        m_renderer = nullptr;
+        if (m_renderer) {
+            anari::release(dev, m_renderer);
+            m_renderer = nullptr;
+        }
 
-        anari::release(dev, m_world);
-        m_world = nullptr;
+        if (m_world) {
+            anari::release(dev, m_world);
+            m_world = nullptr;
+        }
 
 #if 0
         anari::release(dev, m_device);
@@ -311,6 +316,8 @@ void Anari::unloadAnari()
 {
     releaseDevice(m_device);
 
+    m_colormaps.clear();
+
     if (m_wrapperDevice) {
         anari::unsetParameter(m_wrapperDevice, m_wrapperDevice, "wrappedDevice");
         anari::commitParameters(m_wrapperDevice, m_wrapperDevice);
@@ -321,11 +328,8 @@ void Anari::unloadAnari()
         anari::release(m_nestedDevice, m_nestedDevice);
         m_nestedDevice = nullptr;
     }
+
     m_device = nullptr;
-    anari::unloadLibrary(m_library);
-    m_library = nullptr;
-    anari::unloadLibrary(m_wrapperLibrary);
-    m_wrapperLibrary = nullptr;
 }
 
 anari::Device Anari::recreate(anari::Device dev)
@@ -377,20 +381,44 @@ bool Anari::changeParameter(const Parameter *p)
     } else if (p == m_libraryParam) {
         if (m_device) {
             releaseDevice(m_device);
+            m_device = nullptr;
         }
 
+        anari::Device nested = nullptr;
         auto libname = m_libraryParam->getValue();
-        auto lib = anari::loadLibrary(libname.c_str(), anariStatusFunc, this);
-        if (lib) {
-            anari::Extensions extensions = anari::extension::getDeviceExtensionStruct(lib, "default");
-            if (!extensions.ANARI_KHR_GEOMETRY_TRIANGLE)
-                sendWarning("device does not support ANARI_KHR_GEOMETRY_TRIANGLE");
-            if (!extensions.ANARI_KHR_CAMERA_PERSPECTIVE)
-                sendWarning("device does not support ANARI_KHR_CAMERA_PERSPECTIVE");
-            if (!extensions.ANARI_KHR_MATERIAL_MATTE)
-                sendWarning("device doesn't support ANARI_KHR_MATERIAL_MATTE");
+        if (libname.empty())
+            libname = "viskores";
+        if (libname == "viskores") {
+            nested = viskores::interop::anari::ANARILoadDevice(libname);
+            if (!nested) {
+                sendError("failed to load viskores default device");
+            }
+            auto rt = getRendererTypes(nullptr, nested);
+            setParameterChoices(m_rendererParam, rt);
+        } else {
+            auto lib = anari::loadLibrary(libname.c_str(), anariStatusFunc, this);
+            if (lib) {
+                anari::Extensions extensions = anari::extension::getDeviceExtensionStruct(lib, "default");
+                if (!extensions.ANARI_KHR_GEOMETRY_TRIANGLE)
+                    sendWarning("device does not support ANARI_KHR_GEOMETRY_TRIANGLE");
+                if (!extensions.ANARI_KHR_CAMERA_PERSPECTIVE)
+                    sendWarning("device does not support ANARI_KHR_CAMERA_PERSPECTIVE");
+                if (!extensions.ANARI_KHR_MATERIAL_MATTE)
+                    sendWarning("device does not support ANARI_KHR_MATERIAL_MATTE");
 
-            auto nested = anari::newDevice(lib, "default");
+                nested = anari::newDevice(lib, "default");
+                if (!nested) {
+                    sendError("failed to create default device for library %s", libname.c_str());
+                }
+                auto rt = getRendererTypes(lib, nested);
+                setParameterChoices(m_rendererParam, rt);
+                anari::unloadLibrary(lib);
+            } else {
+                sendError("failed to load library %s", libname.c_str());
+            }
+        }
+
+        if (nested) {
             auto dev = nested;
             if (m_wrapperDevice) {
                 anari::setParameter(m_wrapperDevice, m_wrapperDevice, "wrappedDevice", nested);
@@ -406,41 +434,36 @@ bool Anari::changeParameter(const Parameter *p)
                 m_nestedDevice = nested;
                 assert(m_world);
 
-                auto rt = getRendererTypes(lib, nested);
-                setParameterChoices(m_rendererParam, rt);
-
                 m_renderer = createRenderer(dev, m_rendererParam->getValue());
             } else {
                 sendError("failed to create default device");
                 unloadAnari();
             }
-
-        } else {
-            sendError("failed to load library %s", libname.c_str());
         }
-        anari::unloadLibrary(m_library);
-        m_library = lib;
+        m_renderManager.setModified();
     } else if (p == m_debugWrapper) {
         if (m_debugWrapper->getValue()) {
-            if (!m_wrapperLibrary) {
-                m_wrapperLibrary = anari::loadLibrary("debug", anariStatusFunc, this);
-            }
-            if (m_wrapperLibrary) {
-                if (!m_wrapperDevice) {
-                    m_wrapperDevice = anari::newDevice(m_wrapperLibrary, "debug");
-                    anari::setParameter(m_wrapperDevice, m_wrapperDevice, "wrappedDevice", m_nestedDevice);
-                    anari::commitParameters(m_wrapperDevice, m_wrapperDevice);
+            if (!m_wrapperDevice) {
+                auto lib = anari::loadLibrary("debug", anariStatusFunc, this);
+                if (lib) {
+                    m_wrapperDevice = anari::newDevice(lib, "debug");
+                    if (m_wrapperDevice) {
+                        anari::setParameter(m_wrapperDevice, m_wrapperDevice, "wrappedDevice", m_nestedDevice);
+                        anari::commitParameters(m_wrapperDevice, m_wrapperDevice);
+
+                        releaseDevice(m_device);
+                        recreate(m_wrapperDevice); // do not release m_nestedDevice, as it is wrapped and still in use
+                        m_device = m_wrapperDevice;
+                    }
+                    anari::unloadLibrary(lib);
                 }
-                releaseDevice(m_device);
-                recreate(m_wrapperDevice); // do not release m_nestedDevice, as it is wrapped and still in use
-                m_device = m_wrapperDevice;
             }
         } else {
             if (m_wrapperDevice) {
-                releaseDevice(m_wrapperDevice);
+                recreate(m_nestedDevice);
+
                 anari::unsetParameter(m_wrapperDevice, m_wrapperDevice, "wrappedDevice");
                 anari::commitParameters(m_wrapperDevice, m_wrapperDevice);
-                recreate(m_nestedDevice);
                 anari::release(m_wrapperDevice, m_wrapperDevice);
                 m_wrapperDevice = nullptr;
             }
@@ -450,7 +473,7 @@ bool Anari::changeParameter(const Parameter *p)
             anari::release(m_device, m_renderer);
         }
         m_renderer = nullptr;
-        if (m_library && m_device) {
+        if (m_device) {
             auto rt = m_rendererParam->getValue();
             m_renderer = createRenderer(m_device, rt);
             if (!m_renderer) {
@@ -666,6 +689,10 @@ void Anari::removeObject(std::shared_ptr<RenderObject> vro)
     while (!anim_geometry.empty() && anim_geometry.back().empty())
         anim_geometry.pop_back();
 
+    if (t == -1 || t == m_timestep) {
+        m_renderManager.setModified();
+    }
+
     CERR << "removeObject(" << ro->senderId << "/" << ro->variant << ", t=" << t << "@" << m_timestep << "/"
          << numTimesteps() << ")" << std::endl;
 
@@ -682,7 +709,7 @@ std::shared_ptr<RenderObject> Anari::addObject(int sender, const std::string &se
     if (!species.empty()) {
         CERR << "add object: species=" << species << ", " << *container << std::endl;
         // make sure that colormap exists on current device
-        addColorMap(species, nullptr);
+        //addColorMap(species, nullptr);
         ro->colorMap = &m_colormaps[species];
     }
     ro->create(m_device);
@@ -694,6 +721,10 @@ std::shared_ptr<RenderObject> Anari::addObject(int sender, const std::string &se
         if (anim_geometry.size() <= size_t(t))
             anim_geometry.resize(t + 1);
         anim_geometry[t].push_back(ro);
+    }
+
+    if (t == -1 || t == m_timestep) {
+        m_renderManager.setModified();
     }
 
     m_renderManager.addObject(ro);

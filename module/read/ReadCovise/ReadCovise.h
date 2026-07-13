@@ -56,7 +56,7 @@ struct Element {
     bool is_geometry = false;
     ssize_t objnum = -1;
     int index = -1, block = -1;
-    off_t offset = 0;
+    ssize_t offset = 0;
     std::vector<Element *> subelems;
     AttributeList attribs;
 };
@@ -66,12 +66,11 @@ class ReadCovise: public vistle::Reader {
 
 public:
     ReadCovise(const std::string &name, int moduleID, mpi::communicator comm);
-    ~ReadCovise() override;
 
-    virtual bool examine(const vistle::Parameter *param) override;
-    virtual bool prepareRead() override;
-    virtual bool read(Token &token, int timestep = -1, int block = -1) override;
-    virtual bool finishRead() override;
+    bool examine(const vistle::Parameter *param) override;
+    bool prepareRead() override;
+    bool read(Token &token, int timestep = -1, int block = -1) override;
+    bool finishRead() override;
 
 private:
     bool readSkeleton(const int port, Element *elem);

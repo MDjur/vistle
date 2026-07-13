@@ -1,12 +1,13 @@
 #ifndef VISTLE_MODULE_MODULE_IMPL_H
 #define VISTLE_MODULE_MODULE_IMPL_H
 
+#include "module.h"
+
 #include <vistle/core/message.h>
 #include <vistle/core/messages.h>
 #include <cassert>
 
 namespace vistle {
-
 template<class Type>
 typename Type::const_ptr BlockTask::accept(const Port *port)
 {
@@ -158,6 +159,13 @@ typename Type::const_ptr Module::expect(const std::string &port)
     Port *p = findInputPort(port);
     assert(p);
     return expect<Type>(p);
+}
+
+template<class Payload>
+bool Module::sendMessageWithPayload(message::Message &message, Payload &payload) const
+{
+    auto pl = addPayload(message, payload);
+    return this->sendMessage(message, &pl);
 }
 
 

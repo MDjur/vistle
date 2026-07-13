@@ -47,6 +47,11 @@ jobs:
             large_index: ON
 
     steps:
+    - name: Sync and update submodules recursive
+      uses: actions/checkout@v2
+      with:
+        submodules: 'recursive'
+
     - name: Show info
       if: runner.os == 'Linux'
       run: |
@@ -66,6 +71,7 @@ jobs:
         sudo apt-get update && sudo apt-get install
         ninja-build
         libglew-dev
+        catch2
         qttools5-dev
         qtscript5-dev
         libqt5scripttools5
@@ -105,7 +111,6 @@ jobs:
         libvtk9-dev
         libnetcdf-mpi-dev
         libembree-dev
-        #libsnappy-dev # lz4 and zstd are better
 
     - name: Install ISPC
       if: runner.os == 'Linux'
@@ -119,7 +124,7 @@ jobs:
         # workaround for https://github.com/actions/setup-python/issues/577
         #brew list -1 | grep python | while read formula; do brew unlink $formula; brew link --overwrite $formula; done
         HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1 \
-        brew install ninja botan boost assimp ispc embree coreutils jpeg-turbo zstd lz4 qt tbb glew open-scene-graph libzip libarchive vtk tinyxml2 python hdf5 netcdf cgal proj cgal
+        brew install ninja botan boost catch2 assimp ispc embree coreutils jpeg-turbo zstd lz4 qtbase tbb glew open-scene-graph libzip libarchive vtk tinyxml2 python hdf5 netcdf cgal proj cgal fmt
 
     - name: Free disk space
       if: runner.os == 'Linux'
@@ -134,11 +139,6 @@ jobs:
         large-packages: false
         docker-images: true
         swap-storage: true
-
-    - name: Sync and update submodules recursive
-      uses: actions/checkout@v2
-      with:
-        submodules: 'recursive'
 
     - name: ccache
       uses: hendrikmuhs/ccache-action@v1.2

@@ -123,7 +123,8 @@ class V_MODULEEXPORT Module: public ParameterManager, public MessageSender {
     friend class BlockTask;
 
 public:
-    static bool setup(const std::string &shmname, int moduleID, const std::string &cluster, int rank);
+    static bool setup(const std::string &shmname, const std::string &classname, std::string modulename, int moduleID,
+                      const std::string &cluster, int rank);
     static bool cleanup(bool dedicated_process);
 
     Module(const std::string &name, const int moduleID, mpi::communicator comm);
@@ -156,6 +157,8 @@ public:
 
     Port *createInputPort(const std::string &name, const std::string &description, const int flags = 0);
     Port *createOutputPort(const std::string &name, const std::string &description, const int flags = 0);
+    void setPortFlags(const std::string &portName, Port::Flags flags);
+    void setPortFlags(Port *port, Port::Flags flags);
     bool destroyPort(const std::string &portName);
     bool destroyPort(const Port *port);
     bool setPortState(const Port *port, message::ItemInfo::PortState state);
@@ -274,7 +277,7 @@ public:
     //request execution of this module
     void execute() const;
 
-    void updateMeta(vistle::Object::ptr object) const;
+    virtual void updateMeta(vistle::Object::ptr object) const;
 
 protected:
     virtual void setInputSpecies(const std::string &species); //< _species attribute on input has changed
@@ -339,7 +342,13 @@ protected:
     void clearResultCaches();
     void enableResultCaches(bool on);
 
+    void addInputParameters();
+    void addOutputParameters();
+
 private:
+    bool m_inputParametersAdded = false;
+    bool m_outputParametersAdded = false;
+
     std::shared_ptr<StateTracker> m_stateTracker;
     int m_receivePolicy;
     int m_schedulingPolicy;
@@ -351,7 +360,7 @@ private:
     Port *findOutputPort(const std::string &name);
     const Port *findOutputPort(const std::string &name) const;
 
-    bool needsSync(const message::Message &m) const;
+    virtual bool needsSync(const message::Message &m) const;
 
     //! notify that a module has added a parameter
     virtual bool parameterAdded(const int senderId, const std::string &name, const message::AddParameter &msg,
@@ -441,13 +450,15 @@ V_MODULEEXPORT Object::const_ptr Module::expect<Object>(Port *port);
 
 } // namespace vistle
 
+#endif
+
 #ifdef MODULE_THREAD
 #ifdef MODULE_STATIC
 #define MODULE_MAIN_THREAD(X, THREAD_MODE) \
     static std::shared_ptr<vistle::Module> newModuleInstance(const std::string &name, int moduleId, \
                                                              mpi::communicator comm) \
     { \
-        vistle::Module::setup("dummy shm", moduleId, "dummy cluster", comm.rank()); \
+        vistle::Module::setup("dummy shm", #X, name, moduleId, "dummy cluster", comm.rank()); \
         return std::shared_ptr<X>(new X(name, moduleId, comm)); \
     } \
     static vistle::ModuleRegistry::RegisterClass registerModule##X(VISTLE_MODULE_NAME, newModuleInstance);
@@ -456,13 +467,11 @@ V_MODULEEXPORT Object::const_ptr Module::expect<Object>(Port *port);
     static std::shared_ptr<vistle::Module> newModuleInstance(const std::string &name, int moduleId, \
                                                              mpi::communicator comm) \
     { \
-        vistle::Module::setup("dummy shm", moduleId, "dummy cluster", comm.rank()); \
+        vistle::Module::setup("dummy shm", #X, name, moduleId, "dummy cluster", comm.rank()); \
         return std::shared_ptr<X>(new X(name, moduleId, comm)); \
     } \
     BOOST_DLL_ALIAS(newModuleInstance, newModule)
 #endif
-
-#define MODULE_DEBUG(X)
 #else
 // MPI_THREAD_FUNNELED is sufficient, but apparently not provided by the CentOS build of MVAPICH2
 #define MODULE_MAIN_THREAD(X, THREAD_MODE) \
@@ -479,11 +488,11 @@ V_MODULEEXPORT Object::const_ptr Module::expect<Object>(Port *port);
             const std::string name = argv[3]; \
             int moduleID = atoi(argv[4]); \
             mpi::environment mpi_environment(argc, argv, THREAD_MODE, true); \
-            vistle::registerTypes(); \
+            vistle::initializeTypes(); \
             mpi::communicator comm_world; \
             rank = comm_world.rank(); \
             size = comm_world.size(); \
-            vistle::Module::setup(shmname, moduleID, cluster, rank); \
+            vistle::Module::setup(shmname, #X, argv[0], moduleID, cluster, rank); \
             { \
                 X module(name, moduleID, comm_world); \
                 module.eventLoop(); \
@@ -501,19 +510,8 @@ V_MODULEEXPORT Object::const_ptr Module::expect<Object>(Port *port);
         } \
         return 0; \
     }
-
-#ifdef NDEBUG
-#define MODULE_DEBUG(X)
-#else
-#define MODULE_DEBUG(X) \
-    std::cerr << #X << ": PID " << get_process_handle() << std::endl; \
-    std::cerr << "   attach debugger within 10 s" << std::endl; \
-    sleep(10); \
-    std::cerr << "   continuing..." << std::endl;
-#endif
 #endif
 
 #define MODULE_MAIN(X) MODULE_MAIN_THREAD(X, boost::mpi::threading::funneled)
 
 #include "module_impl.h"
-#endif

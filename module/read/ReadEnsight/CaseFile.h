@@ -17,17 +17,25 @@
 
 #include "DataItem.h"
 
+#include <ostream>
 #include <vector>
 #include <map>
+#include <set>
 #include <string>
 #include <utility>
 
 class TimeSet;
+class CaseFile;
+
+std::ostream &operator<<(std::ostream &os, const CaseFile &cf);
+std::ostream &operator<<(std::ostream &os, const TimeSet &ts);
 
 typedef std::map<std::string, DataItem> DataMap;
 typedef std::vector<TimeSet *> TimeSets;
 
 class CaseFile {
+    friend std::ostream &operator<<(std::ostream &os, const CaseFile &cf);
+
 public:
     enum { v5, v6, gold };
     enum BinType { CBIN, FBIN, NOBIN, UNKNOWN };
@@ -65,22 +73,24 @@ public:
     std::string getDir() const;
 
     // returns the name of the case without extension
-    std::string getProjectName();
+    std::string getProjectName() const;
 
-    std::string printEnVersion();
+    std::string printEnVersion() const;
 
     int getVersion() const { return version_; };
 
     bool empty() const { return empty_; };
 
     void addTimeSet(TimeSet *ts);
-    const TimeSets &getAllTimeSets() const;
+    TimeSet *getLastTimeSet();
     const TimeSet *getLastTimeSet() const;
-    const TimeSet *getTimeSet(int idx) const;
+    TimeSets getAllTimeSets() const;
+    TimeSet *getTimeSet(int idx) const;
     const TimeSet *getTimeSet(const std::string &field) const;
     const TimeSet *getGeoTimeSet() const;
-    TimeSet *getLastTimeSet();
     std::vector<float> getAllRealTimes() const;
+    std::vector<int> getAllTimes() const;
+    std::string getFileForTime(float t, const std::string &field = {}) const;
 
     std::vector<std::string> makeFileNames(const std::string &baseName, const TimeSet *ts) const;
 
@@ -93,15 +103,19 @@ private:
     std::string fullFilename_;
     std::string dir_;
     std::string projectNm_;
-    TimeSets timeSets_;
+    std::map<int, TimeSet *> timeSets_;
     std::map<std::string, int> fieldMap_;
     int geoTsIdx_; // time set index of geometry
     BinType binType_ = UNKNOWN;
     int connectivityFileIndex_ = -1; // index of the connectivity file, -1: all time steps
+    std::set<int> usedTimeSets_;
+    TimeSet *lastTimeSet_ = nullptr;
 };
 
 // simple data class to store time step information
 class TimeSet {
+    friend std::ostream &operator<<(std::ostream &os, const TimeSet &ts);
+
 public:
     TimeSet(const int &n, const int &numTs);
     TimeSet(const TimeSet &ts);
@@ -131,4 +145,5 @@ private:
     std::vector<int> fileNums_; // file numbers
     std::vector<float> rTimes_; // real times
 };
+
 #endif

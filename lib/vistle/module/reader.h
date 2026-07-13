@@ -80,8 +80,9 @@ public:
     *  After constructing the class, the method is called after all parameters have been set to their initial value with param==nullptr.
     *  Otherwise, the changed parameter is passed.
     *  Call @ref setTimesteps and @ref setPartitions according to the data to be read.
+    *  @return return true if and only if the module is ready to read.
     */
-    virtual bool examine(const Parameter *param = nullptr);
+    virtual bool examine(const Parameter *param = nullptr) = 0;
 
     /// called for every unit of work to be read
     /** Called for every unit of work to be read.
@@ -104,10 +105,14 @@ public:
     //! query into how many parts the data should be split
     int numPartitions() const;
 
+    //! query number of timesteps to read
+    int numTimesteps() const;
+
 protected:
     void initDone() override;
     Parameter *addParameterGeneric(const std::string &name, std::shared_ptr<Parameter> parameter) override;
     bool removeParameter(const std::string &name) override;
+    void updateMeta(vistle::Object::ptr object) const override;
 
     enum ParallelizationMode {
         Serial, ///< only one operation at a time, all blocks of a timestep first, then other timesteps
@@ -176,11 +181,12 @@ protected:
 
     IntParameter *m_first = nullptr;
     IntParameter *m_last = nullptr;
-    IntParameter *m_increment = nullptr;
-    IntParameter *m_distributeTime = nullptr;
-    IntParameter *m_firstRank = nullptr;
 
 private:
+    IntParameter *m_distributeTime = nullptr;
+    IntParameter *m_firstRank = nullptr;
+    IntParameter *m_increment = nullptr;
+
     struct ReaderProperties {
         ReaderProperties(const Meta *m, ReaderTime rtime, int nPart, int conc)
         : meta(m), time(rtime), numpart(nPart), concurrency(conc)
@@ -197,7 +203,6 @@ private:
     bool readTimesteps(std::shared_ptr<Token> &prev, const ReaderProperties &prop);
     bool prepare() override;
     bool compute() override;
-
     ParallelizationMode m_parallel = Serial;
     std::mutex m_mutex; // protect ports and message queues
     std::deque<std::shared_ptr<Token>> m_tokens;
@@ -220,7 +225,7 @@ private:
 
     unsigned long m_tokenCount = 0;
     std::shared_ptr<StringParameter> m_firstFileBrowser;
-
+    std::string m_datasetName;
     /*
     * # files (api)
     * file selection (ui)

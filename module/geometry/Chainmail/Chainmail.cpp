@@ -15,7 +15,7 @@
 
 #include "Chainmail.h"
 #include <vistle/core/scalar.h>
-#include <eigen3/unsupported/Eigen/Splines>
+#include <unsupported/Eigen/Splines>
 
 
 MODULE_MAIN(Chainmail)
@@ -42,10 +42,6 @@ Chainmail::Chainmail(const std::string &name, int moduleID, mpi::communicator co
     m_numYSegments = addIntParameter("number_of_diameter_segments",
                                      "number of quads used to aproximate the torus around its axis", 5);
 }
-
-Chainmail::~Chainmail()
-{}
-
 
 template<typename T>
 Vector3 vec(const T &t, Index i)

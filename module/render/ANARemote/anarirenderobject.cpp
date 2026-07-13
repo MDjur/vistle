@@ -81,18 +81,24 @@ void unmapParameterArray(Device device, Object object, const char *name)
 template<typename T>
 void ShmArrayDeleter(const void *userPtr, const void *appMemory)
 {
-    auto shm = reinterpret_cast<vistle::ShmVector<T> *>(const_cast<void *>(userPtr));
-    shm->unref();
+    auto shmHandle = reinterpret_cast<vistle::ShmVector<T> *>(const_cast<void *>(userPtr));
+
+    // destructor reduces refcount and deletes the array if the count is 0
+    delete shmHandle;
 }
 
 template<typename T>
 inline anari::Array1D shareArray1D(anari::Device d, const vistle::ShmVector<T> &shm, uint64_t numItems1)
 {
     assert(numItems1 <= shm->size());
-    shm->ref();
+
+    // create independent copy of the shm handle (copy constructor increases refcount),
+    // and let ShmArrayDeleter delete it when the ANARI array is destroyed
+    auto *shmHandle = new vistle::ShmVector<T>(shm);
+
     auto appMemory = shm->data();
     static auto deleter = &ShmArrayDeleter<T>;
-    return anariNewArray1D(d, appMemory, deleter, &shm, anari::detail::getType<T>(), numItems1);
+    return anariNewArray1D(d, appMemory, deleter, shmHandle, anari::detail::getType<T>(), numItems1);
 }
 
 AnariRenderObject::AnariRenderObject(anari::Device device, int senderId, const std::string &senderPort,
@@ -121,7 +127,7 @@ struct ArrayAccess<D, vistle::Vec<Scalar, 3>> {
     const vistle::Scalar *x = nullptr, *y = nullptr, *z = nullptr;
 
     ArrayAccess(const vistle::Vec<Scalar, 3>::const_ptr &src)
-    : sz(src->getSize()), x(&src->x()[0]), y(&src->y()[0]), z(&src->z()[0])
+    : sz(src->getSize()), x(src->x().data()), y(src->y().data()), z(src->z().data())
     {}
     vistle::Index size() const { return sz; }
     D operator[](vistle::Index i) const
@@ -136,7 +142,7 @@ struct ArrayAccess<float, vistle::Vec<Scalar, 3>> {
     const vistle::Scalar *x = nullptr, *y = nullptr, *z = nullptr;
 
     ArrayAccess(const vistle::Vec<Scalar, 3>::const_ptr &src)
-    : sz(src->getSize()), x(&src->x()[0]), y(&src->y()[0]), z(&src->z()[0])
+    : sz(src->getSize()), x(src->x().data()), y(src->y().data()), z(src->z().data())
     {}
     vistle::Index size() const { return sz; }
     float operator[](vistle::Index i) const { return sqrtf(x[i] * x[i] + y[i] * y[i] + z[i] * z[i]); }
@@ -147,7 +153,7 @@ struct ArrayAccess<D, vistle::Vec<S>> {
     vistle::Index sz = vistle::InvalidIndex;
     const S *x = nullptr;
 
-    ArrayAccess(const typename vistle::Vec<S>::const_ptr &src): sz(src->getSize()), x(&src->x()[0]) {}
+    ArrayAccess(const typename vistle::Vec<S>::const_ptr &src): sz(src->getSize()), x(src->x().data()) {}
     vistle::Index size() const { return sz; }
     D operator[](vistle::Index i) const { return D(x[i]); }
 };
@@ -203,7 +209,7 @@ void AnariRenderObject::create(anari::Device device)
             if (auto begin = anari::mapParameterArray<anari::std_types::uvec3>(device, geom, "primitive.index",
                                                                                tri->getNumCorners() / 3)) {
                 auto end = begin + tri->getNumCorners() / 3;
-                const auto *cl = &tri->cl()[0];
+                const auto *cl = tri->cl().data();
                 for (auto it = begin; it != end; ++it) {
                     *it = {unsigned(*cl++), unsigned(*cl++), unsigned(*cl++)};
                 }
@@ -217,7 +223,7 @@ void AnariRenderObject::create(anari::Device device)
             if (auto begin = anari::mapParameterArray<anari::std_types::uvec4>(device, geom, "primitive.index",
                                                                                quad->getNumCorners() / 4)) {
                 auto end = begin + quad->getNumCorners() / 4;
-                const auto *cl = &quad->cl()[0];
+                const auto *cl = quad->cl().data();
                 for (auto it = begin; it != end; ++it) {
                     *it = {unsigned(*cl++), unsigned(*cl++), unsigned(*cl++), unsigned(*cl++)};
                 }
@@ -232,8 +238,8 @@ void AnariRenderObject::create(anari::Device device)
         useNormals =
             normals && normals->guessMapping(poly) == vistle::DataBase::Vertex; // FIXME: remap per-primitive normals
         if (auto begin = anari::mapParameterArray<anari::std_types::uvec3>(device, geom, "primitive.index", ntri)) {
-            const auto *cl = &poly->cl()[0];
-            const auto *el = &poly->el()[0];
+            const auto *cl = poly->cl().data();
+            const auto *el = poly->el().data();
 
             auto it = begin;
             for (Index i = 0; i < poly->getNumElements(); ++i) {
@@ -271,12 +277,12 @@ void AnariRenderObject::create(anari::Device device)
 
         if (nPoints > 0) {
             flattenCoordinates = true;
-            cl = &line->cl()[0];
+            cl = line->cl().data();
             numCorners = nPoints;
         }
 
         if (auto begin = anari::mapParameterArray<Index>(device, geom, "primitive.index", nPoints - nStrips)) {
-            const auto *el = &line->el()[0];
+            const auto *el = line->el().data();
             auto it = begin;
             for (Index e = 0; e < nStrips; ++e) {
                 for (Index idx = el[e]; idx < el[e + 1] - 1; ++idx) {
@@ -325,21 +331,7 @@ void AnariRenderObject::create(anari::Device device)
         if (this->mapdata->guessMapping(geometry) == DataBase::Element)
             attr = "primitive";
     }
-    if (auto t = Texture1D::as(this->mapdata)) {
-        haveColor = true;
-        attr += ".color";
-        if (auto begin = anari::mapParameterArray<anari::std_types::bvec4>(device, geom, attr.c_str(), t->getSize())) {
-            auto end = begin + t->getSize();
-            const auto *ct = &t->pixels()[0];
-            auto w = t->getWidth();
-            const auto *tc = &t->coords()[0];
-            for (auto it = begin; it != end; ++it) {
-                Index idx = std::min(Index(*tc++ * w), w - 1);
-                *it = {ct[idx * 4], ct[idx * 4 + 1], ct[idx * 4 + 2], ct[idx * 4 + 3]};
-            }
-            anari::unmapParameterArray(device, geom, attr.c_str());
-        }
-    } else if (auto s = Vec<Scalar, 1>::as(this->mapdata)) {
+    if (auto s = Vec<Scalar, 1>::as(this->mapdata)) {
         useSampler = true;
         attr += ".attribute0";
         if (cl) {
@@ -413,28 +405,7 @@ void AnariColorMap::create(anari::Device dev)
         anari::setParameter(device, sampler, "name", "color:" + species);
         anari::setParameter(device, sampler, "inAttribute", "attribute0");
         anari::setParameter(device, sampler, "filter", "nearest");
-        if (tex) {
-            if (auto begin =
-                    anari::mapParameterArray<anari::std_types::bvec4>(device, sampler, "image", tex->getWidth())) {
-                auto end = begin + tex->getWidth();
-                const auto *ct = &tex->pixels()[0];
-                for (auto it = begin; it != end; ++it) {
-                    *it = {ct[0], ct[1], ct[2], ct[3]};
-                    ct += 4;
-                }
-                anari::unmapParameterArray(device, sampler, "image");
-            }
-            auto range = tex->getMax() - tex->getMin();
-            if (range > 0.) {
-                anari::std_types::mat4 smat{{{1.f / static_cast<float>(range), 0.f, 0.f, 0.f},
-                                             {0.f, 1.f, 0.f, 0.f},
-                                             {0.f, 0.f, 1.f, 0.f},
-                                             {0.f, 0.f, 0.f, 1.f}}};
-                anari::setParameter(device, sampler, "inTransform", smat);
-                anari::setParameter(device, sampler, "inOffset",
-                                    anari::std_types::vec4{-static_cast<float>(tex->getMin() / range), 0.f, 0.f, 0.f});
-            }
-        } else {
+        if (rgba.empty()) {
             if (auto begin = anari::mapParameterArray<anari::std_types::bvec4>(device, sampler, "image", 2)) {
                 auto it = begin;
                 *it = {63, 63, 63, 255};
@@ -443,6 +414,21 @@ void AnariColorMap::create(anari::Device dev)
                 ++it;
                 assert(it == begin + 2);
                 anari::unmapParameterArray(device, sampler, "image");
+            }
+        } else {
+            if (auto begin = anari::mapParameterArray<anari::std_types::bvec4>(device, sampler, "image", rgba.size())) {
+                std::copy(rgba.begin(), rgba.end(), begin);
+                anari::unmapParameterArray(device, sampler, "image");
+            }
+            auto range = max - min;
+            if (range > 0.) {
+                anari::std_types::mat4 smat{{{1.f / static_cast<float>(range), 0.f, 0.f, 0.f},
+                                             {0.f, 1.f, 0.f, 0.f},
+                                             {0.f, 0.f, 1.f, 0.f},
+                                             {0.f, 0.f, 0.f, 1.f}}};
+                anari::setParameter(device, sampler, "inTransform", smat);
+                anari::setParameter(device, sampler, "inOffset",
+                                    anari::std_types::vec4{-static_cast<float>(min / range), 0.f, 0.f, 0.f});
             }
         }
         anari::commitParameters(device, sampler);

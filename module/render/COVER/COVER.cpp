@@ -19,6 +19,7 @@
 #include <vistle/core/placeholder.h>
 #include <vistle/core/statetracker.h>
 #include <vistle/util/threadname.h>
+#include <vistle/util/strings.h>
 
 #include <osg/Node>
 #include <osg/Group>
@@ -30,6 +31,7 @@
 #include <VistlePluginUtil/VistleMessage.h>
 #include "VistleGeometryGenerator.h"
 #include "CoverConfigBridge.h"
+#include "vistle/renderer/renderer.h"
 
 #include "COVER.h"
 
@@ -54,7 +56,7 @@
 
 #include <vistle/manager/run_on_main_thread.h>
 
-#if defined(WIN32)
+#if defined(_WIN32)
 const char libcover[] = "mpicover.dll";
 #elif defined(__APPLE__)
 const char libcover[] = "libmpicover.dylib";
@@ -75,111 +77,12 @@ COVER::DelayedObject::DelayedObject(std::shared_ptr<PluginRenderObject> pro, Vis
 , generator(generator)
 , node_future(std::async(std::launch::async, [this]() {
     setThreadName("COVER:Geom:" + name);
-    auto result = this->generator();
-    return result;
+    return this->generator.makeNode();
 }))
 {}
 
-COVER::Variant::Variant(const std::string &basename, const std::string &variant): variant(variant), ro(variant)
-{
-    std::stringstream s;
-    s << basename;
-    if (!variant.empty())
-        s << "/" << variant;
-    name = s.str();
 
-    if (variant.empty()) {
-        root = new osg::ClipNode;
-    } else {
-        root = new osg::Group;
-    }
-    root->setName(name);
-
-    constant = new osg::Group;
-    constant->setName(name + "/static");
-    root->addChild(constant);
-
-    animated = new StaticSequence;
-    animated->setName(name + "/animated");
-    root->addChild(animated);
-}
-
-COVER::Creator::Creator(int id, const std::string &name, osg::ref_ptr<osg::Group> parent)
-: id(id), name(name), baseVariant(name)
-{
-    parent->addChild(baseVariant.root);
-    coVRPluginList::instance()->addNode(baseVariant.root, nullptr, COVER::the()->m_plugin);
-}
-
-bool COVER::Creator::empty() const
-{
-    if (!variants.empty())
-        return false;
-
-    if (baseVariant.animated->getNumChildren() > 0)
-        return false;
-    if (baseVariant.constant->getNumChildren() > 0)
-        return false;
-
-    return true;
-}
-
-const COVER::Variant &COVER::Creator::getVariant(const std::string &variantName,
-                                                 vistle::RenderObject::InitialVariantVisibility vis) const
-{
-    if (variantName.empty() || variantName == "NULL")
-        return baseVariant;
-
-    auto it = variants.find(variantName);
-    if (it == variants.end()) {
-        it = variants.emplace(std::make_pair(variantName, Variant(name, variantName))).first;
-        if (vis != vistle::RenderObject::DontChange)
-            it->second.ro.setInitialVisibility(vis);
-        baseVariant.constant->addChild(it->second.root);
-        coVRPluginList::instance()->addNode(it->second.root, &it->second.ro, COVER::the()->m_plugin);
-    }
-    return it->second;
-}
-
-bool COVER::Creator::removeVariant(const std::string &variantName)
-{
-    osg::ref_ptr<osg::Group> root;
-
-    if (variantName.empty() || variantName == "NULL") {
-        root = baseVariant.root;
-    } else {
-        auto it = variants.find(variantName);
-        if (it != variants.end()) {
-            root = it->second.root;
-            variants.erase(it);
-        }
-    }
-
-    if (!root)
-        return false;
-
-    coVRPluginList::instance()->removeNode(root, true, root);
-    while (root->getNumParents() > 0) {
-        root->getParent(0)->removeChild(root);
-    }
-
-    return true;
-}
-
-osg::ref_ptr<osg::Group> COVER::Creator::root(const std::string &variant) const
-{
-    return getVariant(variant).root;
-}
-osg::ref_ptr<osg::Group> COVER::Creator::constant(const std::string &variant) const
-{
-    return getVariant(variant).constant;
-}
-osg::ref_ptr<osg::Sequence> COVER::Creator::animated(const std::string &variant) const
-{
-    return getVariant(variant).animated;
-}
-
-COVER::Creator &COVER::getCreator(int id)
+Creator &COVER::getCreator(int id)
 {
     auto it = creatorMap.find(id);
     if (it == creatorMap.end()) {
@@ -265,7 +168,8 @@ void COVER::setPlugin(coVRPlugin *plugin)
     if (plugin) {
         cover->getObjectsRoot()->addChild(vistleRoot);
         coVRPluginList::instance()->addNode(vistleRoot, nullptr, plugin);
-        m_colormaps[""] = OsgColorMap(false); // fake colormap for objects without mapped data for using shaders
+        m_colormaps[ColorMapKey("")] =
+            OsgColorMap(false); // fake colormap for objects without mapped data for using shaders
         initDone();
     } else if (m_plugin) {
         prepareQuit();
@@ -292,9 +196,9 @@ bool COVER::parameterAdded(const int senderId, const std::string &name, const me
         plugin = plugin.substr(0, plugin.size() - 3);
     if (boost::algorithm::ends_with(plugin, "Vtkm"))
         plugin = plugin.substr(0, plugin.size() - 4);
-    if (plugin == "CutGeometry" || plugin == "Clip")
+    if (plugin == "CutGeometry" || plugin == "Clip" || plugin == "CellClip")
         plugin = "CuttingSurface";
-    if (plugin == "DisCOVERay" || plugin == "OsgRenderer" || plugin == "ANARemote")
+    if (plugin == "DisCOVERay" || plugin == "ANARemote")
         plugin = "RhrClient";
     if (plugin == "Color" || plugin == "ColorRandom")
         plugin = "ColorBars";
@@ -397,6 +301,7 @@ bool COVER::executeAll() const
 {
     message::Execute exec; // execute all sources in dataflow graph
     exec.setDestId(message::Id::MasterHub);
+    exec.setOnlyWithChangedParameters(true);
     sendMessage(exec);
     return true;
 }
@@ -424,6 +329,22 @@ osg::ref_ptr<osg::Group> COVER::getParent(VistleRenderObject *ro)
         assert(parent);
     }
     return parent;
+}
+
+opencover::coVRAnimationManager::FillMode getAnimationFill(const vistle::Object::const_ptr &geometry,
+                                                           const vistle::Object::const_ptr &texture)
+{
+    std::string mode;
+    if (texture)
+        mode = texture->getAttribute(vistle::attribute::AnimationFill);
+    if (mode.empty() && geometry)
+        mode = geometry->getAttribute(vistle::attribute::AnimationFill);
+    mode = to_lower(mode);
+    if (mode == "last")
+        return opencover::coVRAnimationManager::Last;
+    else if (mode == "cycle")
+        return opencover::coVRAnimationManager::Cycle;
+    return opencover::coVRAnimationManager::Nothing;
 }
 
 void COVER::removeObject(std::shared_ptr<vistle::RenderObject> vro)
@@ -491,7 +412,8 @@ void COVER::removeObject(std::shared_ptr<vistle::RenderObject> vro)
                         if (removed) {
                             //std::cerr << "empty timestep: removed some timesteps" << std::endl;
                             if (cr.animated(variant)->getNumChildren() > 0) {
-                                coVRAnimationManager::instance()->addSequence(cr.animated(variant));
+                                coVRAnimationManager::instance()->addSequence(
+                                    cr.animated(variant), getAnimationFill(pro->geometry, pro->mapdata));
                             } else {
                                 coVRAnimationManager::instance()->removeSequence(cr.animated(variant));
                             }
@@ -617,10 +539,10 @@ std::shared_ptr<vistle::RenderObject> COVER::addObject(int senderId, const std::
         auto vgr = VistleGeometryGenerator(pro, geometry, normals, texture);
         auto cache = getOrCreateGeometryCache<GeometryCache>(senderId, senderPort);
         vgr.setGeometryCache(*cache);
-        auto species = vgr.species();
-        if (!species.empty()) {
+        const auto &key = vgr.colorMapKey();
+        if (!key.species.empty()) {
             VistleGeometryGenerator::lock();
-            m_colormaps[species];
+            m_colormaps[key];
             VistleGeometryGenerator::unlock();
         }
         vgr.setColorMaps(&m_colormaps);
@@ -631,7 +553,7 @@ std::shared_ptr<vistle::RenderObject> COVER::addObject(int senderId, const std::
     }
     const int t = pro->timestep;
     if (t >= 0) {
-        coVRAnimationManager::instance()->addSequence(creator.animated(variant));
+        coVRAnimationManager::instance()->addSequence(creator.animated(variant), getAnimationFill(geometry, texture));
     }
 
     osg::ref_ptr<osg::Group> parent = getParent(cro.get());
@@ -656,13 +578,8 @@ bool COVER::render()
                 break;
             }
             auto status = node_future.wait_for(std::chrono::seconds(0));
-#if !defined(__clang__) && defined(__GNUC__) && (__GNUC__ == 4) && (__GNUC_MINOR__ <= 6)
-            if (!status)
-                break;
-#else
             if (status != std::future_status::ready)
                 break;
-#endif
             ++numReady;
         }
 
@@ -688,7 +605,8 @@ bool COVER::render()
                 const std::string variant = pro->variant;
                 const int t = pro->timestep;
                 if (t >= 0) {
-                    coVRAnimationManager::instance()->addSequence(creator.animated(variant));
+                    coVRAnimationManager::instance()->addSequence(creator.animated(variant),
+                                                                  getAnimationFill(pro->geometry, pro->mapdata));
                 }
                 osg::ref_ptr<osg::Group> parent = getParent(pro->coverRenderObject.get());
                 parent->addChild(tr);
@@ -722,28 +640,24 @@ bool COVER::render()
     return didWork;
 }
 
-bool COVER::addColorMap(const std::string &species, Object::const_ptr colormap)
+bool COVER::addColorMap(const vistle::message::Colormap &cm, std::vector<vistle::RGBA> &rgba)
 {
-    if (auto texture = Texture1D::as(colormap)) {
-        VistleGeometryGenerator::lock();
-        auto &cmap = m_colormaps[species];
-        cmap.setName(species);
-        cmap.setRange(texture->getMin(), texture->getMax());
+    ColorMapKey key(cm.species(), cm.source());
+    std::string species = cm.species();
+    VistleGeometryGenerator::lock();
+    auto &cmap = m_colormaps[key];
+    cmap.setName(species);
+    cmap.setRange(cm.min(), cm.max());
 
-        cmap.image->setPixelFormat(GL_RGBA);
-        cmap.image->setImage(texture->getWidth(), 1, 1, GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE,
-                             const_cast<unsigned char *>(&texture->pixels()[0]), osg::Image::NO_DELETE);
-        cmap.image->dirty();
+    cmap.image->setPixelFormat(GL_RGBA);
+    unsigned char *pix = new unsigned char[rgba.size() * 4];
+    memcpy(pix, rgba.data(), rgba.size() * 4);
+    cmap.image->setImage(rgba.size(), 1, 1, GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, pix, osg::Image::USE_NEW_DELETE);
+    cmap.image->dirty();
+    cmap.setBlendWithMaterial(cm.blendWithMaterial());
+    VistleGeometryGenerator::unlock();
 
-        cmap.setBlendWithMaterial(texture->hasAttribute(attribute::BlendWithMaterial));
-        VistleGeometryGenerator::unlock();
-    }
-
-    std::string plugin = colormap->getAttribute(attribute::Plugin);
-    if (!plugin.empty())
-        cover->addPlugin(plugin.c_str());
-
-    int modId = colormap->getCreator();
+    int modId = cm.senderId();
     auto it = m_interactorMap.find(modId);
     if (it == m_interactorMap.end()) {
         std::cerr << rank() << ": no module with id " << modId << " found for colormap for species " << species
@@ -764,13 +678,21 @@ bool COVER::addColorMap(const std::string &species, Object::const_ptr colormap)
         return true;
     }
 
-    auto att = colormap->getAttribute(attribute::ColorMap);
-    if (att.empty()) {
-        ro->removeAttribute("COLORMAP");
-    } else {
-        ro->addAttribute("COLORMAP", att);
-        std::cerr << rank() << ": adding COLORMAP attribute for " << species << std::endl;
+    std::stringstream attr;
+    attr << species << "_" << cm.source() << '\n'
+         << species << '\n'
+         << cm.min() << '\n'
+         << cm.max() << '\n'
+         << rgba.size() << '\n'
+         << '0';
+
+    attr.precision(4);
+    attr << std::fixed;
+    for (size_t index = 0; index < rgba.size(); index++) {
+        for (int c = 0; c < 4; ++c)
+            attr << "\n" << int(rgba[index][c]) / 255.f;
     }
+    ro->addAttribute("COLORMAP", attr.str());
 
     coVRPluginList::instance()->removeObject(inter->getObjName(), true);
     coVRPluginList::instance()->newInteractor(inter->getObject(), inter);
@@ -778,9 +700,10 @@ bool COVER::addColorMap(const std::string &species, Object::const_ptr colormap)
     return true;
 }
 
-bool COVER::removeColorMap(const std::string &species)
+bool COVER::removeColorMap(const std::string &species, int sourceModule)
 {
-    auto it = m_colormaps.find(species);
+    ColorMapKey key(species, sourceModule);
+    auto it = m_colormaps.find(key);
     if (it == m_colormaps.end())
         return false;
 
@@ -1005,6 +928,36 @@ void COVER::eventLoop()
     }
 }
 
+bool COVER::needsSync(const vistle::message::Message &m) const
+{
+    using namespace vistle::message;
+
+    switch (m.type()) {
+    case CANCELEXECUTE:
+    case KILL:
+    case BARRIER:
+    case SETID:
+    case SETNAME:
+    case ADDHUB:
+    case REMOVEHUB:
+    case CONNECT:
+    case DISCONNECT:
+    case ADDPARAMETER:
+    case SETPARAMETER:
+    case SETPARAMETERCHOICES:
+    case CONFIGUREPARAMETER:
+    case REMOVEPARAMETER:
+    case REPLAYFINISHED:
+    case vistle::message::COVER:
+    case COLORMAP:
+    case REMOVECOLORMAP:
+        return true;
+    default:
+        break;
+    }
+    return Renderer::needsSync(m);
+}
+
 bool COVER::handleMessage(const message::Message *message, const MessagePayload &payload)
 {
     switch (message->type()) {
@@ -1029,7 +982,7 @@ bool COVER::handleMessage(const message::Message *message, const MessagePayload 
         InteractorMap::iterator it = m_interactorMap.find(setname.module());
         if (it != m_interactorMap.end()) {
             auto inter = it->second;
-            inter->setDisplayName(setname.name());
+            inter->setDisplayName(state().getModuleDisplayName(setname.module()));
             coVRPluginList::instance()->newInteractor(inter->getObject(), inter);
         }
         return ret;
@@ -1040,5 +993,3 @@ bool COVER::handleMessage(const message::Message *message, const MessagePayload 
 
     return Renderer::handleMessage(message, payload);
 }
-
-PluginRenderObject::~PluginRenderObject() = default;

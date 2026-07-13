@@ -3,6 +3,11 @@
 
 #include "SupportedVariables.h"
 #include <vistle/module/module.h>
+
+#define exprtk_enable_debugging
+#define exprtk_disable_caseinsensitivity
+#define exprtk_disable_string_capabilities
+#define exprtk_disable_rtl_io_file
 #include "../../general/Calc/exprtk/exprtk.hpp"
 
 
@@ -35,8 +40,8 @@ public:
 private:
     bool changeParameter(const vistle::Parameter *p) override;
     bool compute() override;
-    vistle::StringParameter *m_expression;
-    vistle::IntParameter *m_filterMode;
+    vistle::StringParameter *m_expression = nullptr;
+    vistle::IntParameter *m_filterMode = nullptr;
     Symbols m_symbols;
 };
 

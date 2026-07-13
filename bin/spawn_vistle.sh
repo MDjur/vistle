@@ -16,22 +16,27 @@ envvars="$envvars PYTHONHOME PYTHONPATH"
 envvars="$envvars COVISE_PATH COVISEDIR ARCHSUFFIX COCONFIG COCONFIG_DEBUG"
 envvars="$envvars COVCONFIG COVCONFIG_HOST COVCONFIG_CLUSTER COVCONFIG_DEBUG COVCONFIG_IGNORE_ERRORS"
 envvars="$envvars VISTLE_KEY VISTLE_SHM_SIZE VISTLE_SHM_PER_RANK VISTLE_AFFINITY"
-envvars="$envvars VISTLE_ROOT VISTLE_BUILDTYPE"
-envvars="$envvars LD_LIBRARY_PATH LD_PRELOAD"
-envvars="$envvars DYLD_LIBRRARY_PATH VISTLE_DYLD_LIBRARY_PATH DYLD_FRAMEWORK_PATH VISTLE_DYLD_FRAMEWORK_PATH"
-envvars="$envvars DYLD_FALLBACK_LIBRRARY_PATH VISTLE_DYLD_FALLBACK_LIBRARY_PATH DYLD_FALLBACK_FRAMEWORK_PATH VISTLE_DYLD_FALLBACK_FRAMEWORK_PATH"
+envvars="$envvars VISTLE_ROOT VISTLE_BUILDTYPE VISTLE_STARTUP_DELAY"
+envvars="$envvars VISKORES_LOG_LEVEL VISKORES_DEVICE VISKORES_DEVICE_INSTANCE VISKORES_NUM_THREADS"
 
-for v in LIBRARY_PATH FRAMEWORK_PATH FALLBACK_LIBRARY_PATH FALLBACK_FRAMEWORK_PATH INSERT_LIBRARIES; do
-    eval val="\${VISTLE_DYLD_${v}}"
-    if [ -n "${val}" ]; then
-        export DYLD_$v="$val"
-    fi
-    envvars="$envvars DYLD_${v} VISTLE_DYLD_${v}"
-done
+if [ "$(uname)" = "Darwin" ]; then
+    for v in LIBRARY_PATH FRAMEWORK_PATH FALLBACK_LIBRARY_PATH FALLBACK_FRAMEWORK_PATH INSERT_LIBRARIES; do
+        eval val="\${VISTLE_DYLD_${v}}"
+        if [ -n "${val}" ]; then
+            export DYLD_$v="$val"
+        fi
+        envvars="$envvars DYLD_${v} VISTLE_DYLD_${v}"
+    done
+else
+    envvars="$envvars LD_LIBRARY_PATH LD_PRELOAD"
+fi
 
 if [ -n "$VISTLE_LOGFILE" ]; then
-    mkdir -p $(dirname "$VISTLE_LOGFILE") || echo "Could not create directory for $VISTLE_LOGFILE" && exit 1
-    exec > $VISTLE_LOGFILE 2>&1
+    if mkdir -p $(dirname "$VISTLE_LOGFILE"); then
+        exec > $VISTLE_LOGFILE 2>&1
+    else
+        echo "Could not create directory for log file $VISTLE_LOGFILE"
+    fi
 fi
 
 function doexec() {
@@ -39,6 +44,10 @@ function doexec() {
     exec "$@" < /dev/null
 }
 
+CONTAINER=${container}
+if [ -z "$CONTAINER" -a -f /.dockerenv ]; then
+    CONTAINER=docker
+fi
 
 if [ -n "$VISTLE_LAUNCH" ]; then
    case $VISTLE_LAUNCH in
@@ -98,7 +107,7 @@ export MV2_ENABLE_AFFINITY=0 # necessary for MPI_THREAD_MULTIPLE support
 export MV2_HOMOGENEOUS_CLUSTER=1 # faster start-up
 
 MPI_IMPL="mpich"
- 
+
 if mpirun -version 2>&1| grep -q open-mpi\.org; then
    MPI_IMPL="ompi"
    #echo "OpenMPI spawn: $@"
@@ -114,7 +123,7 @@ fi
 
 if [ -n "$PBS_ENVIRONMENT" ]; then
    if [ "$MPI_IMPL" = "mpich" ]; then
-    
+
       #echo "PBS: mpiexec $@"
       mpiexec -genvall hostname
       mpiexec -genvall printenv
@@ -192,6 +201,12 @@ fi
 
 case "$MPI_IMPL" in
     ompi)
+        if [ "$(id -u)" = "0" ]; then
+            ALLOWROOT="--allow-run-as-root"
+            if [ -z "$CONTAINER" ]; then
+                echo "Running as root, even though not in container"
+            fi
+        fi
         case "$BINDTO" in
             none|numa)
                 BIND="--bind-to $BINDTO"
@@ -207,18 +222,18 @@ case "$MPI_IMPL" in
         done
 
         if [ -n "$MPIHOSTFILE" ]; then
-            doexec mpirun $ENVS $LAUNCH -np ${MPISIZE} $TAGOUTPUT $BIND --hostfile ${MPIHOSTFILE} $WRAPPER "$@"
+            doexec mpirun $ENVS $ALLOWROOT $LAUNCH -np ${MPISIZE} $TAGOUTPUT $BIND --hostfile ${MPIHOSTFILE} $WRAPPER "$@"
         elif [ -n "$MPIHOSTS" ]; then
-            doexec mpirun $ENVS $LAUNCH -np ${MPISIZE} $TAGOUTPUT $BIND -H ${MPIHOSTS} $WRAPPER "$@"
+            doexec mpirun $ENVS $ALLOWROOT $LAUNCH -np ${MPISIZE} $TAGOUTPUT $BIND -H ${MPIHOSTS} $WRAPPER "$@"
         else
-            doexec mpirun $ENVS $LAUNCH -np ${MPISIZE} $TAGOUTPUT $BIND $WRAPPER "$@"
+            doexec mpirun $ENVS $ALLOWROOT $LAUNCH -np ${MPISIZE} $TAGOUTPUT $BIND $WRAPPER "$@"
         fi
         ;;
       mpt)
           doexec mpirun -np ${MPISIZE} $LAUNCH $WRAPPER "$@"
       ;;
     *)
-        if [ -n "$MPIHOSTFILE" ]; then	
+        if [ -n "$MPIHOSTFILE" ]; then
             doexec mpirun -envall ${PREPENDRANK} -np ${MPISIZE} -f ${MPIHOSTFILE} $LAUNCH $WRAPPER "$@"
         elif [ -n "$MPIHOSTS" ]; then
             doexec mpirun -envall ${PREPENDRANK} -np ${MPISIZE} -hosts ${MPIHOSTS} $LAUNCH $WRAPPER "$@"

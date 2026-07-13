@@ -810,11 +810,7 @@ QString RemoteFileSystemModelPrivate::size(const QModelIndex &index) const
 
 QString RemoteFileSystemModelPrivate::size(qint64 bytes)
 {
-#if QT_VERSION >= 0x050A00
     return QLocale::system().formattedDataSize(bytes);
-#else
-    return QString::number(bytes);
-#endif
 }
 
 /*!
@@ -1615,7 +1611,7 @@ bool RemoteFileSystemModel::indexValid(const QModelIndex &index) const
  */
 void RemoteFileSystemModelPrivate::_q_directoryChanged(const QString &directory, const QStringList &files)
 {
-    Q_Q(RemoteFileSystemModel);
+    //Q_Q(RemoteFileSystemModel);
 
     RemoteFileSystemModelPrivate::RemoteFileSystemNode *parentNode = node(directory, true);
     if (!parentNode->children.isEmpty()) {

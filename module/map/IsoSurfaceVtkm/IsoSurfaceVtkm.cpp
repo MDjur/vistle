@@ -54,11 +54,10 @@ IsoSurfaceVtkm::IsoSurfaceVtkm(const std::string &name, int moduleID, mpi::commu
     setReducePolicy(message::ReducePolicy::OverAll);
 
     m_computeNormals =
-        addIntParameter("compute_normals", "compute normals (structured grids only)", false, Parameter::Boolean);
-}
+        addIntParameter("compute_normals", "compute per-vertex surface normals", false, Parameter::Boolean);
 
-IsoSurfaceVtkm::~IsoSurfaceVtkm()
-{}
+    updateModuleInfo();
+}
 
 bool IsoSurfaceVtkm::changeParameter(const Parameter *param)
 {
@@ -69,6 +68,10 @@ bool IsoSurfaceVtkm::changeParameter(const Parameter *param)
             setReducePolicy(message::ReducePolicy::PerTimestep);
         else
             setReducePolicy(message::ReducePolicy::OverAll);
+
+        bool perValue = m_pointOrValue->getValue() == Value;
+        setParameterReadOnly(m_isovalue, !perValue);
+        setParameterReadOnly(m_isopoint, perValue);
     }
 
     if (param == m_isovalue || param == m_pointOrValue) {

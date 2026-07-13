@@ -39,8 +39,6 @@ public slots:
     void quitRequested(bool &allowed);
 
     void aboutVistle();
-    void aboutLicense();
-    void aboutIcons();
     void aboutQt();
 
 private slots:
@@ -52,6 +50,7 @@ private slots:
     void saveDataFlowNetwork(const QString &filename = QString(), int hubId = vistle::message::Id::Invalid);
     void saveDataFlowNetworkOnGui(const QString &filename = QString());
     void saveDataFlowNetworkOnHub(const QString &filename = QString());
+    void updateDataFlowNetwork();
     void executeDataFlowNetwork();
     void connectVistle();
 
@@ -70,8 +69,6 @@ private slots:
     void lockUi(bool locked);
 
 private:
-    void about(const char *title, const char *file);
-
     std::unique_ptr<vistle::VistleConnection> m_vistleConnection;
     std::unique_ptr<vistle::UserInterface> m_ui;
 #ifdef HAVE_PYTHON

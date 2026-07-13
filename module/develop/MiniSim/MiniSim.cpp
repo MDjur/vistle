@@ -29,6 +29,8 @@ MiniSimModule::MiniSimModule(const std::string &name, int moduleID, mpi::communi
     createSimParams();
 
     m_intOptions.push_back(addIntParameter("frequency", "the pipeline is processed for every nth simulation cycle", 1));
+    m_intOptions.push_back(
+        addIntParameter("most_important_iteration", "force the pipeline to process this iteration", -1));
     m_intOptions.push_back(addIntParameter("keep_timesteps",
                                            "if true timesteps are cached and processed as time series", true,
                                            vistle::Parameter::Boolean));
@@ -94,7 +96,7 @@ insitu::ObjectRetriever::PortAssignedObjectList MiniSimModule::getData(const ins
                 oscillation->setMapping(DataBase::Mapping::Element);
                 oscillation->setGrid(m_grids[block.first]);
                 oscillation->setBlock(block.first);
-                oscillation->addAttribute(attribute::Species, "oscillation");
+                oscillation->describe("oscillation", id());
                 m_adapter->updateMeta(oscillation);
                 outputData.push_back(insitu::ObjectRetriever::PortAssignedObject{meshName, varName, oscillation});
             }

@@ -25,10 +25,37 @@ PARAM_TAG = "parameters"
 EXAMPLE_TAG = "example"
 VSL_TAG = "vslFile"
 
+class ModuleStateObserver(vistle.PythonStateObserver):
+    portStates = {}
+
+    def __init__(self):
+        super(ModuleStateObserver, self).__init__()
+    def itemInfo(self, text, type, senderId, port):
+        #print(f"ItemInfo: text={text}, type={type}, senderId={senderId}, port={port}")
+        super(ModuleStateObserver, self).itemInfo(text, type, senderId, port)
+    def portState(self, state, sender, port):
+        key = (sender, port)
+        self.portStates[key] = state
+        #print(f"PortState: state={state}, sender={sender}, port={port}")
+        super(ModuleStateObserver, self).portState(state, sender, port)
+
+    def getPortState(self, id, port):
+        key = (id, port)
+        if key in self.portStates:
+            return self.portStates[key]
+        return None
+
+observer = ModuleStateObserver()
 #-------------Functions-------------#
 
 
 def createModuleImage(name, inPorts, outPorts):
+    red = "#c81e1eff"
+    turquoise = "#64c8c8ff"
+    red = "#c81e1eff"
+    grey = "#969696ff"
+    yellow = "#c8c81eff"
+
     size = 1.
     letterWidth = 58 / 100 * size
     widths = [len(name) * letterWidth + size, size *
@@ -41,14 +68,19 @@ def createModuleImage(name, inPorts, outPorts):
         height + spiderLegOffsetTop + spiderLegOffsetBot) + "em\" >\n"
     image += getStyle(size) + "\n"
     image += getRect(0, spiderLegOffsetTop, width,
-                     height, "#64c8c8ff", 0.1, 0.1) + "\n"
+                     height, turquoise, 0.1, 0.1) + "\n"
 
     portDistance = size/5
     portStartPos = portDistance
     num = len(inPorts)
-    for port, tooltip in inPorts:
+    for port, tooltip, state in inPorts:
+        col = red
+        if state == vistle.Item.PortState.Disabled:
+            col = grey
+        if state == vistle.Item.PortState.Optional:
+            col = yellow
         image += getRect(portStartPos, spiderLegOffsetTop, size,
-                         size, color="#c81e1eff", tooltip=port) + "\n"
+                         size, color=col, tooltip=port) + "\n"
         text = tooltip + "<tspan> (" + port + ")</tspan>"
         image += getPortDescriptionSpider(size, portStartPos +
                                           size/2, spiderLegOffsetTop, num, text) + "\n"
@@ -60,9 +92,14 @@ def createModuleImage(name, inPorts, outPorts):
 
     num = -1 * len(outPorts)
     portStartPos = portDistance
-    for port, tooltip in outPorts:
+    for port, tooltip, state in outPorts:
+        col = red
+        if state == vistle.Item.PortState.Disabled:
+            col = grey
+        if state == vistle.Item.PortState.Optional:
+            col = yellow
         image += getRect(portStartPos, spiderLegOffsetTop + height -
-                         size, size, size, color="#c81e1eff", tooltip=port) + "\n"
+                         size, size, size, color=col, tooltip=port) + "\n"
         text = tooltip + "<tspan> (" + port + ")</tspan>"
         image += getPortDescriptionSpider(size, portStartPos +
                                           size/2, spiderLegOffsetTop + height, num, text) + "\n"
@@ -145,10 +182,10 @@ def getModuleHeadLine(mod):
 def getModuleHtml(mod):
     inPorts = []
     for p in vistle.getInputPorts(mod):
-        inPorts.append([p, vistle.getPortDescription(mod, p)])
+        inPorts.append([p, vistle.getPortDescription(mod, p), observer.getPortState(mod, p)])
     outPorts = []
     for p in vistle.getOutputPorts(mod):
-        outPorts.append([p, vistle.getPortDescription(mod, p)])
+        outPorts.append([p, vistle.getPortDescription(mod, p), observer.getPortState(mod, p)])
     return "\n" + createModuleImage(vistle.getModuleName(mod), inPorts, outPorts) + "\n"
 
 
@@ -172,28 +209,83 @@ def getInputPortsStringDescription(mod):
 def getOutputPortsDescription(mod):
     return getPortDescriptionString(mod, vistle.getOutputPorts(mod), "Output ports")
 
+def collapsibleParameterGroups():
+    return ["Reader", "Renderer", "System"]
+
+def isCollapsibleParameterGroup(mod, group):
+    if collapsibleParameterGroups().__contains__(group):
+        return True
+    return False
+
+
+def getParameterGroupTable(mod, group, params):
+    if group not in params:
+        return ""
+    table = "\n"
+    collapsible = isCollapsibleParameterGroup(mod, group)
+
+    description = ""
+    if collapsible: 
+        table += ":::{admonition} Supported " + group + " Parameters\n"
+        table += "    :class: dropdown\n\n"
+        description = f"../../{group.lower()}-parameters.md"
+    elif group != "":
+        table += getHeadline(f"{group} Parameters", "###") + "\n"
+    table += getTableLine(["name", "description", "type"])
+    table += getTableLine(["-", "-", "-"])
+    for param in params[group]:
+        if param.startswith("_config:"):
+            continue
+        paramtext = param
+        if collapsible:
+            target = f"{param.replace('_','-')}"
+            if target.startswith("-"):
+                target = target[1:] 
+            target = f"{param}"
+            paramtext = f"[{param}]({description}#{target})"
+        table += getTableLine([paramtext, vistle.getParameterTooltip( mod, param), vistle.getParameterType(mod, param)])
+    if collapsible: 
+        table += "\n"
+        table += f"The meaning of these parameters is described in more detail in the [{group} Parameters]({description}) documentation.\n"
+        table += ":::\n"
+    table += "\n"
+
+    return table
 
 def getParametersString(mod):
     allParams = vistle.getParameters(mod)
-    params = []
+    if len(allParams) == 0:
+        return ""
+
+    # group parameters by their group
+    params = {}
     for param in allParams:
-        if param[0] != '_':
-            params.append(param)
+        group = vistle.getParameterGroup(mod, param)
+        if group not in params:
+            params[group] = []
+        params[group].append(param)
+
     paramString = "\n"
-    if len(params) > 0:
-        paramString += getHeadline("Parameters", "##") + getTableLine(
-            ["name", "description", "type"]) + getTableLine(["-", "-", "-"])
-    for param in params:
-        paramString += getTableLine([param, vistle.getParameterTooltip(
-            mod, param), vistle.getParameterType(mod, param)])
+    paramString += getHeadline("Parameters", "##") + "\n"
+
+    paramString += getParameterGroupTable(mod, "", params)   
+    for group in params.keys():
+        if group == "" or isCollapsibleParameterGroup(mod, group):
+            continue
+        paramString += getParameterGroupTable(mod, group, params)   
+    for group in collapsibleParameterGroups():
+        paramString += getParameterGroupTable(mod, group, params)   
+
     return paramString
 
 
 def getExampleString(mod, example) -> str:
     link =f"vistle:///open#module/{MODULE_CATEGORY}/{MODULE_NAME}/{example}"
+    wf = f"{example}_workflow.png"
+    res = f"{example}_result.png"
     line = f"""<figure float=\"left\">
-    <a href=\"{link}"><img src=\"{example}_workflow.png\" width=\"200\" /></a>
-    <img src=\"{example}_result.png\" width=\"300\"/>
+    <a href=\"{wf}\"><img src=\"{wf}\" width=\"38%\" /></a>
+    <a href=\"{res}\"><img src=\"{res}\" width=\"58%\"/></a>
     <figcaption>Fig.1 <a href=\"{link}\">{example}</a> workflow (left) and expected result (right).</figcaption>
 </figure>"""
 
@@ -266,14 +358,14 @@ def findTag(line, tags):
 
 
 def generateModuleDescriptions() -> None:
-    # print("MODULE_SOURCE_DIR: " + MODULE_SOURCE_DIR)
-    # print("MODULE_NAME: " + MODULE_NAME)
-    # print("MODULE_CATEGORY: " + MODULE_CATEGORY)
-    # print("DESTDIR: " + DESTDIR)
+    #print("MODULE_SOURCE_DIR: " + MODULE_SOURCE_DIR)
+    #print("MODULE_NAME: " + MODULE_NAME)
+    #print("MODULE_CATEGORY: " + MODULE_CATEGORY)
+    #print("DESTDIR: " + DESTDIR)
     
     
     filename = MODULE_SOURCE_DIR + "/" + MODULE_NAME + ".md"
-    # tags with the format [tag]:<value> can be replace by asignig a replacement function to the tag:
+    # tags with the format [tag]:<value> can be replace by assigning a replacement function to the tag:
     essential_tags = {  # these can only appear once and if not found these will be added at the end
         HEADLINE_TAG: getModuleHeadLine,
         HTML_TAG: getModuleHtml,
@@ -285,16 +377,38 @@ def generateModuleDescriptions() -> None:
         EXAMPLE_TAG: getExampleString
     }
 
+
     # spawn the module and wait for its information to arrive at the hub
     mod = vistle.spawn(MODULE_NAME)
-    vistle.barrier()
+    vistle.barrier("spawn module")
+
+    # if there are disabled output ports, connect dummy to all non-optional input ports, so that the module activates them
+    dummy = None
+    haveDisabledPorts = False
+    for p in vistle.getOutputPorts(mod):
+        state = observer.getPortState(mod, p)
+        if state == vistle.Item.PortState.Disabled:
+            haveDisabledPorts = True
+            break
+    if haveDisabledPorts:
+        connectionAdded = False
+        for p in vistle.getInputPorts(mod):
+            state = observer.getPortState(mod, p)
+            if state != vistle.Item.PortState.Optional:
+                if dummy is None:
+                    dummy = vistle.spawn("Gendat")
+                    vistle.barrier("spawn connection dummy")
+                vistle.connect(dummy, "grid_out", mod, p)
+                connectionAdded = True
+        if connectionAdded:
+            vistle.barrier("connect optional inputs")
 
     content_list = readAdditionalDocumentation(filename)
     output = []
     used_tags = set()
     for line in content_list:
         tag, _ = findTag(line, essential_tags.keys())
-        # check if its an essential tag
+        # check if it's an essential tag
         if tag is not None:
             line = essential_tags[tag](mod)
             used_tags.add(tag)

@@ -38,9 +38,11 @@ void Router::initRoutingTable()
     rt[CREATEMODULECOMPOUND] = Track | DestHub | DestManager | HandleOnHub;
     rt[ADDPORT] = Track | DestUi | DestManager | DestModules | TriggerQueue | OnlyRank0 | HandleOnMaster;
     rt[REMOVEPORT] = Track | DestUi | DestManager | DestModules | OnlyRank0;
+    rt[CHANGEPORTFLAGS] = Track | DestUi | DestManager | DestModules | OnlyRank0;
     rt[ADDPARAMETER] = Track | DestUi | DestManager | DestModules | TriggerQueue | OnlyRank0;
     rt[REMOVEPARAMETER] = Track | DestUi | DestManager | DestModules | OnlyRank0;
     rt[SETPARAMETERCHOICES] = Track | DestUi | DestModules | OnlyRank0;
+    rt[CONFIGUREPARAMETER] = Track | DestUi | DestModules | OnlyRank0;
     rt[CONNECT] = Special;
     rt[DISCONNECT] = Special;
     rt[SETPARAMETER] = Track | QueueIfUnhandled | DestManager | DestUi | DestModules | OnlyRank0 | HandleOnMaster;
@@ -75,6 +77,9 @@ void Router::initRoutingTable()
     rt[COVER] = Special;
     rt[INSITU] = Special;
     rt[SETNAME] = Track | HandleOnMaster;
+
+    rt[COLORMAP] = Track | DestMasterHub | DestManager | DestModules | OnlyRank0;
+    rt[REMOVECOLORMAP] = Track | DestMasterHub | DestManager | DestModules | OnlyRank0;
 
     for (int i = ANY + 1; i < NumMessageTypes; ++i) {
         if (rt[i] == 0) {

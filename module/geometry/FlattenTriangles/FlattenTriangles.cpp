@@ -8,7 +8,6 @@
 #include <vistle/core/quads.h>
 #include <vistle/core/normals.h>
 #include <vistle/core/polygons.h>
-#include <vistle/core/texture1d.h>
 
 #include "FlattenTriangles.h"
 
@@ -24,9 +23,6 @@ FlattenTriangles::FlattenTriangles(const std::string &name, int moduleID, mpi::c
     linkPorts(gin, gout);
 }
 
-FlattenTriangles::~FlattenTriangles()
-{}
-
 template<int Dim>
 struct Flatten {
     Triangles::const_ptr tri;
@@ -36,10 +32,10 @@ struct Flatten {
     Index N = 0;
     const Index *cl = nullptr;
     Flatten(Triangles::const_ptr tri, DataBase::const_ptr obj, DataBase::ptr result)
-    : tri(tri), object(obj), result(result), N(tri->getNumCorners()), cl(&tri->cl()[0])
+    : tri(tri), object(obj), result(result), N(tri->getNumCorners()), cl(tri->cl().data())
     {}
     Flatten(Quads::const_ptr quad, DataBase::const_ptr obj, DataBase::ptr result)
-    : quad(quad), object(obj), result(result), N(quad->getNumCorners()), cl(&quad->cl()[0])
+    : quad(quad), object(obj), result(result), N(quad->getNumCorners()), cl(quad->cl().data())
     {}
     template<typename S>
     void operator()(S)

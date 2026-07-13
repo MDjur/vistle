@@ -1,6 +1,7 @@
 #include "Tracer.h"
 #include "BlockData.h"
 #include "Particle.h"
+#include <memory>
 #include <sstream>
 #include <iostream>
 #include <algorithm>
@@ -27,7 +28,7 @@ using namespace vistle;
 namespace mpi = boost::mpi;
 
 
-DEFINE_ENUM_WITH_STRING_CONVERSIONS(StartStyle, (Line)(Plane)(Cylinder))
+DEFINE_ENUM_WITH_STRING_CONVERSIONS(StartStyle, (Line)(Plane) /*(Cylinder)*/)
 DEFINE_ENUM_WITH_STRING_CONVERSIONS(TraceDirection, (Both)(Forward)(Backward))
 DEFINE_ENUM_WITH_STRING_CONVERSIONS(ParticlePlacement, (InitialRank)(RankById)(RankByTimestep)(Rank0))
 
@@ -69,7 +70,7 @@ DEFINE_ENUM_WITH_STRING_CONVERSIONS(
 
 Tracer::Tracer(const std::string &name, int moduleID, mpi::communicator comm): Module(name, moduleID, comm)
 {
-    setReducePolicy(message::ReducePolicy::PerTimestep);
+    setReducePolicy(message::ReducePolicy::PerTimestep); // for Streamlines
 
     m_inPort[0] = createInputPort("data_in0", "vector field");
     m_outPort[0] = createOutputPort("data_out0", "stream lines or points with mapped vector");
@@ -80,6 +81,23 @@ Tracer::Tracer(const std::string &name, int moduleID, mpi::communicator comm): M
         linkPorts(m_inPort[i], m_outPort[i]);
         setPortOptional(m_inPort[i], true);
     }
+
+#if 0
+    const char *TracerInteraction::P_DIRECTION = "direction";
+    const char *TracerInteraction::P_TDIRECTION = "tdirection";
+    const char *TracerInteraction::P_TASKTYPE = "taskType";
+    const char *TracerInteraction::P_STARTSTYLE = "startStyle";
+    const char *TracerInteraction::P_TRACE_LEN = "trace_len";
+    const char *TracerInteraction::P_FREE_STARTPOINTS = "FreeStartPoints";
+#endif
+
+    m_taskType = addIntParameter("taskType", "task type", Streamlines, Parameter::Choice);
+    V_ENUM_SET_CHOICES(m_taskType, TraceType);
+    m_traceDirection = addIntParameter("tdirection", "direction in which to trace", Both, Parameter::Choice);
+    V_ENUM_SET_CHOICES(m_traceDirection, TraceDirection);
+    m_dtStep = addFloatParameter(
+        "dt_step", "duration of a timestep (for moving points or when data does not specify realtime)", 1. / 25);
+    setParameterRange(m_dtStep, 0.0, 1e6);
     for (int i = 0; i < NumAddPorts; ++i) {
         m_addPort[i] = createOutputPort("add_data_out" + std::to_string(i), "computed field on same geometry");
         linkPorts(m_inPort[0], m_addPort[i]);
@@ -94,49 +112,37 @@ Tracer::Tracer(const std::string &name, int moduleID, mpi::communicator comm): M
     addDescription(TerminationReason, "stop_reason", "stream lines or points with reason for finishing trace");
     addDescription(CellIndex, "cell_index", "stream lines or points with cell index");
     addDescription(BlockIndex, "block_index", "stream lines or points with block index");
-
-#if 0
-    const char *TracerInteraction::P_DIRECTION = "direction";
-    const char *TracerInteraction::P_TDIRECTION = "tdirection";
-    const char *TracerInteraction::P_TASKTYPE = "taskType";
-    const char *TracerInteraction::P_STARTSTYLE = "startStyle";
-    const char *TracerInteraction::P_TRACE_LEN = "trace_len";
-    const char *TracerInteraction::P_FREE_STARTPOINTS = "FreeStartPoints";
-#endif
-
     m_verbose = addIntParameter("verbose", "verbose output", false, Parameter::Boolean);
 
-    m_taskType = addIntParameter("taskType", "task type", Streamlines, Parameter::Choice);
-    V_ENUM_SET_CHOICES(m_taskType, TraceType);
-    addVectorParameter("startpoint1", "1st initial point", ParamVector(0, 0.2, 0));
-    addVectorParameter("startpoint2", "2nd initial point", ParamVector(1, 0, 0));
-    addVectorParameter("direction", "direction for plane", ParamVector(1, 0, 0));
+    m_termPort = createOutputPort("terminal_location", "location where particles stopped");
+
+    setCurrentParameterGroup("Seed Points");
     const Integer max_no_startp = 300;
     m_numStartpoints = addIntParameter("no_startp", "number of startpoints", 2);
     setParameterRange(m_numStartpoints, (Integer)1, max_no_startp);
-    m_maxStartpoints = addIntParameter("max_no_startp", "maximum number of startpoints", max_no_startp);
+    m_startStyle =
+        addIntParameter("startStyle", "initial particle position configuration", (Integer)Line, Parameter::Choice);
+    V_ENUM_SET_CHOICES(m_startStyle, StartStyle);
+    addVectorParameter("startpoint1", "1st initial point", ParamVector(0, 0.2, 0));
+    addVectorParameter("startpoint2", "2nd initial point", ParamVector(1, 0, 0));
+    m_direction = addVectorParameter("direction", "direction for plane", ParamVector(1, 0, 0));
+    m_maxStartpoints =
+        addIntParameter("max_no_startp", "maximum number of startpoints (for parameter/slider limits)", max_no_startp);
     setParameterRange(m_maxStartpoints, (Integer)2, (Integer)1000000);
-    addIntParameter("steps_max", "maximum number of integrations per particle", 1000);
-    setParameterRange("steps_max", (Integer)1, (Integer)1000000);
-    auto tl = addFloatParameter("trace_len", "maximum trace distance", 1.0);
-    setParameterMinimum(tl, 0.0);
+
+    setCurrentParameterGroup("Stop Conditions");
     auto tt = addFloatParameter("trace_time", "maximum trace time", 10000.0);
     setParameterMinimum(tt, 0.0);
-    IntParameter *traceDirection =
-        addIntParameter("tdirection", "direction in which to trace", Both, Parameter::Choice);
-    V_ENUM_SET_CHOICES(traceDirection, TraceDirection);
-    IntParameter *startStyle =
-        addIntParameter("startStyle", "initial particle position configuration", (Integer)Line, Parameter::Choice);
-    V_ENUM_SET_CHOICES(startStyle, StartStyle);
-    IntParameter *integration = addIntParameter("integration", "integration method", (Integer)RK32, Parameter::Choice);
-    V_ENUM_SET_CHOICES(integration, IntegrationMethod);
+    auto tl = addFloatParameter("trace_len", "maximum trace distance", 1.0);
+    setParameterMinimum(tl, 0.0);
+    addIntParameter("steps_max", "maximum number of integrations per particle", 1000);
+    setParameterRange("steps_max", (Integer)1, (Integer)1000000);
     addFloatParameter("min_speed", "minimum particle speed", 1e-4);
     setParameterRange("min_speed", 0.0, 1e6);
-    addFloatParameter("dt_step", "duration of a timestep (for moving points or when data does not specify realtime",
-                      1. / 25);
-    setParameterRange("dt_step", 0.0, 1e6);
 
     setCurrentParameterGroup("Step Length Control");
+    IntParameter *integration = addIntParameter("integration", "integration method", (Integer)RK32, Parameter::Choice);
+    V_ENUM_SET_CHOICES(integration, IntegrationMethod);
     addFloatParameter("h_init", "fixed step size for euler integration", 1e-03);
     setParameterRange("h_init", 0.0, 1e6);
     addFloatParameter("h_min", "minimum step size for rk32 integration", 1e-04);
@@ -169,10 +175,9 @@ Tracer::Tracer(const std::string &name, int moduleID, mpi::communicator comm): M
     setCurrentParameterGroup("");
     m_simplificationError =
         addFloatParameter("simplification_error", "tolerable relative error for result simplification", 3e-3);
-}
 
-Tracer::~Tracer()
-{}
+    updateInfo();
+}
 
 void Tracer::addDescription(int kind, const std::string &name, const std::string &description)
 {
@@ -204,6 +209,7 @@ bool Tracer::prepare()
 {
     m_haveTimeSteps = false;
 
+    m_realtimes.clear();
     grid_in.clear();
     celltree.clear();
     data_in0.clear();
@@ -287,6 +293,10 @@ bool Tracer::compute()
         }
     }
 
+    if (m_realtimes.size() < numSteps + 1) {
+        m_realtimes.resize(numSteps + 1, 0.);
+    }
+
     if (m_gridAttr.size() < numSteps + 1) {
         m_gridAttr.resize(numSteps + 1);
         m_gridTime.resize(numSteps + 1);
@@ -323,9 +333,21 @@ bool Tracer::compute()
         }
     }
 
-    collectAttributes(m_gridAttr[t + 1], m_gridTime[t + 1], grid);
+    auto &gmeta = m_gridTime[t + 1];
+    collectAttributes(m_gridAttr[t + 1], gmeta, grid);
+    double realtime = 0.;
     for (int i = 0; i < NumPorts; ++i) {
-        collectAttributes(m_dataAttr[i][t + 1], m_dataTime[i][t + 1], data[i]);
+        auto &dmeta = m_dataTime[i][t + 1];
+        collectAttributes(m_dataAttr[i][t + 1], dmeta, data[i]);
+        if (realtime == 0.) {
+            realtime = dmeta.realTime();
+        }
+    }
+    if (realtime == 0.) {
+        realtime = gmeta.realTime();
+    }
+    if (m_realtimes[t + 1] == 0.) {
+        m_realtimes[t + 1] = realtime;
     }
 
     grid_in[t + 1].push_back(grid);
@@ -377,10 +399,15 @@ bool Tracer::reduce(int timestep)
             }
         }
     };
-    printGlobalStopStats();
 
     if (timestep == -1 && numTimesteps() > 0 && reducePolicy() == message::ReducePolicy::PerTimestep) {
         // all the work for stream lines has already be done per timestep
+        printGlobalStopStats();
+        return true;
+    }
+
+    if (timestep >= 0 && reducePolicy() != message::ReducePolicy::PerTimestep) {
+        // nothing to do until the final timestep
         return true;
     }
 
@@ -444,7 +471,6 @@ bool Tracer::reduce(int timestep)
     if (maxNumActive <= 0) {
         maxNumActive = std::thread::hardware_concurrency();
     }
-    Index maxNumActiveGlobal = mpi::all_reduce(comm(), maxNumActive, mpi::maximum<Index>());
     auto taskType = (TraceType)getIntParameter("taskType");
     TraceDirection traceDirection = (TraceDirection)getIntParameter("tdirection");
     if (taskType != Streamlines) {
@@ -453,10 +479,10 @@ bool Tracer::reduce(int timestep)
 
     //determine startpoints
     std::vector<Vector3> startpoints;
-    StartStyle startStyle = (StartStyle)getIntParameter("startStyle");
+    StartStyle startStyle = (StartStyle)m_startStyle->getValue();
     Vector3 startpoint1 = getVectorParameter("startpoint1");
     Vector3 startpoint2 = getVectorParameter("startpoint2");
-    Vector3 direction = getVectorParameter("direction");
+    Vector3 direction = m_direction->getValue();
     if (startStyle == Plane) {
         direction.normalize();
         Vector3 v = startpoint2 - startpoint1;
@@ -529,7 +555,7 @@ bool Tracer::reduce(int timestep)
     global.module = this;
     global.int_mode = (IntegrationMethod)getIntParameter("integration");
     global.task_type = (TraceType)getIntParameter("taskType");
-    global.dt_step = getFloatParameter("dt_step");
+    global.num_particles = numparticles;
     global.h_init = getFloatParameter("h_init");
     global.h_min = getFloatParameter("h_min");
     global.h_max = getFloatParameter("h_max");
@@ -545,6 +571,17 @@ bool Tracer::reduce(int timestep)
     global.blocks.resize(numtime);
     global.cell_index_modulus = getIntParameter("cell_index_modulus");
     global.simplification_error = getFloatParameter("simplification_error");
+
+    global.dt_step = m_dtStep->getValue();
+    double timestepWidth = 0.;
+    if (m_haveTimeSteps && timestep >= 0) {
+        timestepWidth = (m_realtimes.back() - m_realtimes.front()) / (numTimesteps() - 1);
+    }
+    if (timestepWidth <= 0.) {
+        timestepWidth = global.dt_step;
+    } else {
+        global.dt_step = timestepWidth;
+    }
 
     global.computeVector = isConnected(*m_outPort[0]);
     global.computeField[0] = global.computeVector;
@@ -585,11 +622,15 @@ bool Tracer::reduce(int timestep)
         }
     }
 
+    if (m_termPort->isConnected()) {
+        global.computeTerminals = true;
+    }
+
     std::vector<Index> stopReasonCount(NumStopReasons, 0);
     std::vector<std::shared_ptr<ParticleT>> allParticles;
     std::set<std::shared_ptr<ParticleT>> localParticles, activeParticles;
 
-    Index numconstant = grid_in.size() ? grid_in[0].size() : 0;
+    Index numconstant = !grid_in.empty() ? grid_in[0].size() : 0;
     for (Index i = 0; i < numconstant; ++i) {
         if (useCelltree && !celltree.empty()) {
             if (celltree[0].size() > i && celltree[0][i].valid())
@@ -614,19 +655,16 @@ bool Tracer::reduce(int timestep)
             rank = 0;
             break;
         case RankByTimestep:
-            rank = t % size();
+            if (global.task_type == Pathlines) {
+                rank = 0;
+            } else {
+                rank = t % size();
+            }
             break;
         }
 
         //create BlockData objects
         global.blocks[t].resize(numblocks + numconstant);
-        for (Index b = 0; b < numconstant; b++) {
-            DataBase::const_ptr din[NumPorts];
-            for (int i = 0; i < NumPorts; ++i) {
-                din[i] = data_in[i][0][b];
-            }
-            global.blocks[t][b].reset(new BlockData(b, grid_in[0][b], data_in0[0][b], din));
-        }
         for (Index b = 0; b < numblocks; b++) {
             if (useCelltree && celltree.size() > size_t(t + 1)) {
                 if (celltree[t + 1].size() > b && celltree[t + 1][b].valid())
@@ -636,8 +674,14 @@ bool Tracer::reduce(int timestep)
             for (int i = 0; i < NumPorts; ++i) {
                 din[i] = data_in[i][t + 1][b];
             }
-            global.blocks[t][b + numconstant].reset(
-                new BlockData(b + numconstant, grid_in[t + 1][b], data_in0[t + 1][b], din));
+            global.blocks[t][b].reset(new BlockData(b, grid_in[t + 1][b], data_in0[t + 1][b], din));
+        }
+        for (Index b = 0; b < numconstant; b++) {
+            DataBase::const_ptr din[NumPorts];
+            for (int i = 0; i < NumPorts; ++i) {
+                din[i] = data_in[i][0][b];
+            }
+            global.blocks[t][b + numblocks].reset(new BlockData(b + numblocks, grid_in[0][b], data_in0[0][b], din));
         }
 
         //create particle objects, 2 if traceDirection==Both
@@ -657,46 +701,35 @@ bool Tracer::reduce(int timestep)
         }
     }
 
-    Index nextParticleToStart = 0;
-    auto startParticles = [this, &nextParticleToStart, &allParticles, &activeParticles, &localParticles,
-                           maxNumActive](int toStart) -> int {
-        int started = 0;
-        while (nextParticleToStart < allParticles.size()) {
-            if (started >= toStart)
-                break;
+    // launch particles
+    for (Index idx = 0; idx < allParticles.size(); ++idx) {
+        auto particle = allParticles[idx];
+        particle->initiateRankSearch();
+    }
+    for (Index idx = 0; idx < allParticles.size(); ++idx) {
+        auto particle = allParticles[idx];
 
-            Index idx = nextParticleToStart;
-            ++nextParticleToStart;
-            auto particle = allParticles[idx];
-            int r = particle->searchRank(comm());
-            if (r >= 0) {
-                ++started;
-                if (rank() == r) {
-                    if (activeParticles.size() < maxNumActive) {
-                        activeParticles.emplace(particle);
-                        particle->startTracing();
-                    } else {
-                        localParticles.emplace(particle);
-                    }
-                }
+        int r = particle->finishRankSearch(comm());
+        if (r < 0) {
+            particle->Deactivate(InitiallyOutOfDomain);
+        } else if (rank() == r) {
+            if (activeParticles.size() < maxNumActive) {
+                activeParticles.emplace(particle);
+                particle->startTracing();
             } else {
-                particle->Deactivate(InitiallyOutOfDomain);
+                localParticles.emplace(particle);
             }
         }
-        return started;
-    };
+    }
 
     std::vector<Index> datasendlist;
     std::vector<std::pair<Index, int>> datarecvlist; // particle id, source mpi rank
     const int mpisize = comm().size();
-    Index numActiveMax = 0, numActiveMin = std::numeric_limits<Index>::max();
+    Index numActiveMax = 0;
     do {
         std::vector<Index> sendlist;
-        Index numStart = maxNumActiveGlobal > numActiveMin ? maxNumActiveGlobal - numActiveMin : 0;
-        startParticles(numStart);
 
         bool first = true;
-        int numDeactivated = 0;
         // build list of particles to send to their owner
         for (auto it = activeParticles.begin(), next = it; it != activeParticles.end(); it = next) {
             next = it;
@@ -713,12 +746,11 @@ bool Tracer::reduce(int timestep)
                     sendlist.push_back(particle->id());
                 }
                 activeParticles.erase(it);
-                ++numDeactivated;
+                particle->finishSegment();
             }
         }
 
-        while (numDeactivated > 0 && !localParticles.empty()) {
-            --numDeactivated;
+        while (activeParticles.size() < maxNumActive && !localParticles.empty()) {
             auto p = *localParticles.begin();
             activeParticles.emplace(p);
             p->startTracing();
@@ -726,57 +758,71 @@ bool Tracer::reduce(int timestep)
         }
 
         if (mpisize == 1) {
-            numActiveMax = numActiveMin = activeParticles.size() + localParticles.size();
+            numActiveMax = activeParticles.size() + localParticles.size();
             continue;
         }
 
         // communicate
         Index num_send = sendlist.size();
         std::vector<Index> num_transmit(mpisize);
+        std::vector<std::vector<Index>> recvlist(mpisize);
         mpi::all_gather(comm(), num_send, num_transmit);
         for (int mpirank = 0; mpirank < mpisize; mpirank++) {
             Index num_recv = num_transmit[mpirank];
-            if (num_recv > 0) {
-                std::vector<Index> recvlist;
-                auto &curlist = rank() == mpirank ? sendlist : recvlist;
-                mpi::broadcast(comm(), curlist, mpirank);
-                assert(curlist.size() == num_recv);
-                for (Index i = 0; i < num_recv; i++) {
-                    Index p_index = curlist[i];
-                    auto p = allParticles[p_index];
-                    assert(!p->isTracing(false));
-                    p->broadcast(comm(), mpirank);
-                    if (p->rank() == rank() && rank() != mpirank) {
-                        datarecvlist.emplace_back(p->id(), mpirank);
-                    }
-                    p->finishSegment();
-                    int r = p->searchRank(comm());
-                    if (r < 0) {
-                        p->Deactivate(OutOfDomain);
-                    } else if (r == rank()) {
-                        if (activeParticles.size() < maxNumActive) {
-                            activeParticles.emplace(p);
-                            p->startTracing();
-                        } else {
-                            localParticles.emplace(p);
-                        }
-                    }
+            if (num_recv == 0)
+                continue;
+
+            auto &curlist = rank() == mpirank ? sendlist : recvlist[mpirank];
+            mpi::broadcast(comm(), curlist, mpirank);
+            assert(curlist.size() == num_recv);
+            for (Index i = 0; i < num_recv; i++) {
+                Index p_index = curlist[i];
+                auto p = allParticles[p_index];
+                assert(!p->isTracing(false));
+                p->broadcast(comm(), mpirank);
+                if (p->rank() == rank() && rank() != mpirank) {
+                    datarecvlist.emplace_back(p->id(), mpirank);
                 }
             }
         }
 
-        std::copy(sendlist.begin(), sendlist.end(), std::back_inserter(datasendlist));
+        // start searching for rank of particles
+        for (int mpirank = 0; mpirank < mpisize; mpirank++) {
+            Index num_recv = num_transmit[mpirank];
 
-        numActiveMin = mpi::all_reduce(comm(), activeParticles.size() + localParticles.size(), mpi::minimum<Index>());
-        numActiveMax = mpi::all_reduce(comm(), activeParticles.size() + localParticles.size(), mpi::maximum<Index>());
-        //std::cerr << "recvlist: " << datarecvlist.size() << ", sendlist: " << sendlist.size() << ", #active="<<activeParticles.size() << std::endl;
-    } while (numActiveMax > 0 || nextParticleToStart < allParticles.size());
-
-    if (mpisize == 1) {
-        for (auto p: allParticles) {
-            p->finishSegment();
+            auto &curlist = rank() == mpirank ? sendlist : recvlist[mpirank];
+            assert(curlist.size() == num_recv);
+            for (Index i = 0; i < num_recv; i++) {
+                Index p_index = curlist[i];
+                auto p = allParticles[p_index];
+                p->initiateRankSearch(rank() == mpirank);
+            }
         }
-    } else {
+
+        // agree on responsible rank and update local and active particle lists
+        for (int mpirank = 0; mpirank < mpisize; mpirank++) {
+            Index num_recv = num_transmit[mpirank];
+
+            auto &curlist = rank() == mpirank ? sendlist : recvlist[mpirank];
+            assert(curlist.size() == num_recv);
+            for (Index i = 0; i < num_recv; i++) {
+                Index p_index = curlist[i];
+                auto p = allParticles[p_index];
+                int r = p->finishRankSearch(comm());
+                if (r < 0) {
+                    p->Deactivate(OutOfDomain);
+                } else if (r == rank()) {
+                    localParticles.emplace(p);
+                }
+            }
+        }
+
+        numActiveMax = mpi::all_reduce(comm(), activeParticles.size() + localParticles.size(), mpi::maximum<Index>());
+
+        std::copy(sendlist.begin(), sendlist.end(), std::back_inserter(datasendlist));
+    } while (numActiveMax > 0);
+
+    if (mpisize > 1) {
         // iterate over all other ranks
         for (int i = 1; i < mpisize; ++i) {
             // start sending particles to owning rank
@@ -824,6 +870,10 @@ bool Tracer::reduce(int timestep)
     unsigned numout = 1;
     if (taskType != Streamlines) {
         numtime = maxTime / global.dt_step + 1;
+        if (taskType == Pathlines && numtime < numTimesteps()) {
+            // make sure that pathlines remain visible until end of simulation
+            numtime = numTimesteps();
+        }
         if (numtime < 1)
             numtime = 1;
         numout = numtime;
@@ -835,116 +885,118 @@ bool Tracer::reduce(int timestep)
             global.points.back()->x().reserve(allParticles.size());
             global.points.back()->y().reserve(allParticles.size());
             global.points.back()->z().reserve(allParticles.size());
-            applyAttributes(global.points.back(), m_gridAttr[timestep + 1]);
+            applyAttributes(global.points.back(), m_gridAttr[0]);
+        } else if (taskType == Pathlines) {
+            global.lines.emplace_back(new Lines(0, 0, 0));
+            applyAttributes(global.lines.back(), m_gridAttr[0]);
+            if (global.lines.size() > 1) {
+                // share coordinates between all timesteps, as the geometry just builds up
+                const auto &l0 = global.lines.front();
+                auto &l = global.lines.back();
+                for (int i = 0; i < 3; ++i) {
+                    l->d()->x[i] = l0->d()->x[i];
+                }
+            }
         } else {
             global.lines.emplace_back(new Lines(0, 0, 0));
             applyAttributes(global.lines.back(), m_gridAttr[timestep + 1]);
-        }
-
-        if (global.computeVector) {
-            global.vecField.emplace_back(new Vec<Scalar, 3>(size_t(0)));
-            applyAttributes(global.vecField.back(), m_dataAttr[0][timestep + 1]);
-            if (taskType == MovingPoints) {
-                global.vecField.back()->x().reserve(allParticles.size());
-                global.vecField.back()->y().reserve(allParticles.size());
-                global.vecField.back()->z().reserve(allParticles.size());
+            if (global.computeTerminals) {
+                global.termPoints.emplace_back(new Points(size_t(0)));
+                global.termPoints.back()->x().reserve(allParticles.size());
+                global.termPoints.back()->y().reserve(allParticles.size());
+                global.termPoints.back()->z().reserve(allParticles.size());
+                applyAttributes(global.termPoints.back(), m_gridAttr[timestep + 1]);
+                global.termReason.emplace_back(new Vec<Index>(size_t(0)));
+                global.termReason.back()->x().reserve(allParticles.size());
             }
         }
-        for (int i = 1; i < NumPorts; ++i) {
+
+        for (int i = 0; i < NumPorts; ++i) {
             if (global.computeField[i]) {
                 if (data_dim[i] == 3) {
                     auto vec = std::make_shared<Vec<Scalar, 3>>(size_t(0));
+                    if (i == 0) {
+                        global.vecField.emplace_back(vec);
+                    }
                     global.fields[i].emplace_back(vec);
                     if (taskType == MovingPoints) {
                         vec->x().reserve(allParticles.size());
                         vec->y().reserve(allParticles.size());
                         vec->z().reserve(allParticles.size());
+                    } else if (taskType == Pathlines) {
+                        // also share mapped data between pathline timesteps
+                        const auto v0 = Vec<Scalar, 3>::as(global.fields[i].front());
+                        auto &v = vec;
+                        for (int i = 0; i < 3; ++i) {
+                            v->d()->x[i] = v0->d()->x[i];
+                        }
                     }
                 } else {
                     auto scal = std::make_shared<Vec<Scalar>>(size_t(0));
                     global.fields[i].emplace_back(scal);
                     if (taskType == MovingPoints) {
                         scal->x().reserve(allParticles.size());
+                    } else if (taskType == Pathlines) {
+                        // also share mapped data between pathline timesteps
+                        const auto s0 = Vec<Scalar>::as(global.fields[i].front());
+                        auto &s = scal;
+                        s->d()->x[0] = s0->d()->x[0];
                     }
                 }
             }
         }
-        if (global.computeId) {
-            global.idField.emplace_back(new Vec<Index>(size_t(0)));
+
+
+        auto initMetaField = [&]<typename S>(std::vector<typename Vec<S>::ptr> &fields, const S &dummy) {
+            auto f = std::make_shared<Vec<S>>(size_t(0));
             if (taskType == MovingPoints) {
-                global.idField.back()->x().reserve(allParticles.size());
+                f->x().reserve(allParticles.size());
+            } else if (taskType == Pathlines) {
+                if (!fields.empty()) {
+                    const auto f0 = Vec<S>::as(fields.front());
+                    f->d()->x[0] = f0->d()->x[0];
+                }
             }
+            fields.emplace_back(f);
+        };
+        if (global.computeId) {
+            initMetaField(global.idField, Index());
         }
         if (global.computeStep) {
-            global.stepField.emplace_back(new Vec<Index>(size_t(0)));
-            if (taskType == MovingPoints) {
-                global.stepField.back()->x().reserve(allParticles.size());
-            }
+            initMetaField(global.stepField, Index());
         }
         if (global.computeTime) {
-            global.timeField.emplace_back(new Vec<Scalar>(size_t(0)));
-            if (taskType == MovingPoints) {
-                global.timeField.back()->x().reserve(allParticles.size());
-            }
+            initMetaField(global.timeField, Scalar());
         }
         if (global.computeStepWidth) {
-            global.stepWidthField.emplace_back(new Vec<Scalar>(size_t(0)));
-            if (taskType == MovingPoints) {
-                global.stepWidthField.back()->x().reserve(allParticles.size());
-            }
+            initMetaField(global.stepWidthField, Scalar());
         }
         if (global.computeDist) {
-            global.distField.emplace_back(new Vec<Scalar>(size_t(0)));
-            if (taskType == MovingPoints) {
-                global.distField.back()->x().reserve(allParticles.size());
-            }
+            initMetaField(global.distField, Scalar());
         }
         if (global.computeStopReason) {
-            global.stopReasonField.emplace_back(new Vec<Index>(size_t(0)));
-            if (taskType == MovingPoints) {
-                global.stopReasonField.back()->x().reserve(allParticles.size());
-            }
+            initMetaField(global.stopReasonField, Index());
         }
         if (global.computeCellIndex) {
-            global.cellField.emplace_back(new Vec<Index>(size_t(0)));
-            if (taskType == MovingPoints) {
-                global.cellField.back()->x().reserve(allParticles.size());
-            }
+            initMetaField(global.cellField, Index());
         }
         if (global.computeBlockIndex) {
-            global.blockField.emplace_back(new Vec<Index>(size_t(0)));
-            if (taskType == MovingPoints) {
-                global.blockField.back()->x().reserve(allParticles.size());
-            }
+            initMetaField(global.blockField, Index());
         }
-    }
 
-    {
         int idx = timestep;
         if (idx < 0)
             idx = 0;
-        if (taskType == MovingPoints) {
-            assert(global.points.size() > size_t(idx));
-            applyAttributes(global.points[idx], m_gridAttr[timestep + 1]);
+        if (taskType == Streamlines) {
+            assert(!global.lines.empty());
+            applyAttributes(global.lines.back(), m_gridAttr[timestep + 1]);
+        } else if (taskType == MovingPoints) {
+            applyAttributes(global.points.back(), m_gridAttr[0]);
         } else {
-            if (taskType == Streamlines) {
-                assert(!global.lines.empty());
-                applyAttributes(global.lines.back(), m_gridAttr[timestep + 1]);
-            } else {
-                assert(global.lines.size() > size_t(idx));
-                applyAttributes(global.lines[idx], m_gridAttr[timestep + 1]);
-            }
+            assert(global.lines.size() > size_t(idx));
+            applyAttributes(global.lines.back(), m_gridAttr[0]);
         }
-        if (global.computeVector) {
-            if (taskType == Streamlines) {
-                assert(!global.vecField.empty());
-                applyAttributes(global.vecField.back(), m_dataAttr[0][timestep + 1]);
-            } else {
-                assert(global.vecField.size() > size_t(idx));
-                applyAttributes(global.vecField[idx], m_dataAttr[0][timestep + 1]);
-            }
-        }
-        for (int i = 1; i < NumPorts; ++i) {
+        for (int i = 0; i < NumPorts; ++i) {
             if (!global.computeField[i])
                 continue;
             if (taskType == Streamlines) {
@@ -952,7 +1004,7 @@ bool Tracer::reduce(int timestep)
                 applyAttributes(global.fields[i].back(), m_dataAttr[i][timestep + 1]);
             } else {
                 assert(global.fields[i].size() > size_t(idx));
-                applyAttributes(global.fields[i][idx], m_dataAttr[i][timestep + 1]);
+                applyAttributes(global.fields[i].back(), m_dataAttr[i][0]);
             }
         }
     }
@@ -997,57 +1049,52 @@ bool Tracer::reduce(int timestep)
         geo->setMeta(meta);
         updateMeta(geo);
 
-        for (int i = 0; i < NumAddPorts; ++i) {
+        for (int p = 0; p < NumAddPorts; ++p) {
+            if (!isConnected(*m_addPort[p])) {
+                continue;
+            }
+
             DataBase::ptr field;
-            if (m_addField[i]->getValue() == ParticleId) {
+            if (m_addField[p]->getValue() == ParticleId) {
                 field = global.idField[i];
-            } else if (m_addField[i]->getValue() == Step) {
+            } else if (m_addField[p]->getValue() == Step) {
                 field = global.stepField[i];
-            } else if (m_addField[i]->getValue() == Time) {
+            } else if (m_addField[p]->getValue() == Time) {
                 field = global.timeField[i];
-            } else if (m_addField[i]->getValue() == StepWidth) {
+            } else if (m_addField[p]->getValue() == StepWidth) {
                 field = global.stepWidthField[i];
-            } else if (m_addField[i]->getValue() == Distance) {
+            } else if (m_addField[p]->getValue() == Distance) {
                 field = global.distField[i];
-            } else if (m_addField[i]->getValue() == TerminationReason) {
+            } else if (m_addField[p]->getValue() == TerminationReason) {
                 field = global.stopReasonField[i];
-            } else if (m_addField[i]->getValue() == CellIndex) {
+            } else if (m_addField[p]->getValue() == CellIndex) {
                 field = global.cellField[i];
-            } else if (m_addField[i]->getValue() == BlockIndex) {
+            } else if (m_addField[p]->getValue() == BlockIndex) {
                 field = global.blockField[i];
             }
 
-            if (isConnected(*m_addPort[i])) {
-                if (field) {
-                    bool initField = true;
-                    for (int j = 0; j < i; ++j) {
-                        if (m_addField[j]->getValue() == m_addField[i]->getValue()) {
-                            initField = false;
-                            break;
-                        }
+            if (field) {
+                bool initField = true;
+                for (unsigned j = 0; j < i; ++j) {
+                    if (m_addField[j]->getValue() == m_addField[i]->getValue()) {
+                        initField = false;
+                        break;
                     }
-                    if (initField) {
-                        field->setGrid(geo);
-                        field->setMeta(meta);
-                        auto kind = m_addField[i]->getValue();
-                        field->addAttribute(attribute::Species, getFieldName(kind));
-                        updateMeta(field);
-                    }
-                    addObject(m_addPort[i], field);
-                } else {
-                    addObject(m_addPort[i], geo);
                 }
+                if (initField) {
+                    field->setGrid(geo);
+                    field->setMeta(meta);
+                    auto kind = m_addField[p]->getValue();
+                    field->describe(getFieldName(kind), this->id());
+                    updateMeta(field);
+                }
+                addObject(m_addPort[p], field);
+            } else {
+                addObject(m_addPort[p], geo);
             }
         }
 
-        if (global.computeVector) {
-            global.vecField[i]->setGrid(geo);
-            global.vecField[i]->setMeta(meta);
-            updateMeta(global.vecField[i]);
-            addObject(m_outPort[0], global.vecField[i]);
-        }
-
-        for (int p = 1; p < NumPorts; ++p) {
+        for (int p = 0; p < NumPorts; ++p) {
             if (!global.computeField[p]) {
                 continue;
             }
@@ -1055,6 +1102,16 @@ bool Tracer::reduce(int timestep)
             global.fields[p][i]->setMeta(meta);
             updateMeta(global.fields[p][i]);
             addObject(m_outPort[p], global.fields[p][i]);
+        }
+
+        if (global.computeTerminals) {
+            global.termPoints.back()->setMeta(meta);
+            global.termReason.back()->setMeta(meta);
+            global.termReason.back()->setGrid(global.termPoints.back());
+            global.termReason.back()->describe(getFieldName(TerminationReason), this->id());
+            updateMeta(global.termPoints.back());
+            updateMeta(global.termReason.back());
+            addObject(m_termPort, global.termReason.back());
         }
     }
 
@@ -1081,29 +1138,44 @@ bool Tracer::reduce(int timestep)
     return true;
 }
 
+void Tracer::updateInfo()
+{
+    switch (m_taskType->getValue()) {
+    case Streamlines:
+        setItemInfo("Streamlines");
+        break;
+    case Pathlines:
+        setItemInfo("Pathlines");
+        break;
+    case Streaklines:
+        setItemInfo("Streaklines");
+        if (rank() == 0)
+            sendError("Streaklines not implemented yet");
+        break;
+    case MovingPoints:
+        setItemInfo("Points");
+        break;
+    }
+}
+
 bool Tracer::changeParameter(const Parameter *param)
 {
     if (param == m_maxStartpoints) {
         setParameterRange(m_numStartpoints, (Integer)1, m_maxStartpoints->getValue());
     } else if (param == m_taskType) {
+        setParameterReadOnly(m_traceDirection, m_taskType->getValue() != Streamlines);
+        setParameterReadOnly(m_dtStep, m_taskType->getValue() == Streamlines);
+
         if (m_taskType->getValue() == Streamlines)
             setReducePolicy(message::ReducePolicy::PerTimestep);
+        else if (m_taskType->getValue() == Pathlines)
+            setReducePolicy(message::ReducePolicy::PerTimestepOrdered);
         else
             setReducePolicy(message::ReducePolicy::OverAll);
-        switch (m_taskType->getValue()) {
-        case Streamlines:
-            setItemInfo("Streamlines");
-            break;
-        case Pathlines:
-            setItemInfo("Pathlines");
-            break;
-        case Streaklines:
-            setItemInfo("Streaklines");
-            break;
-        case MovingPoints:
-            setItemInfo("Points");
-            break;
-        }
+
+        updateInfo();
+    } else if (param == m_startStyle) {
+        setParameterReadOnly(m_direction, m_startStyle->getValue() != Plane);
     }
     return Module::changeParameter(param);
 }

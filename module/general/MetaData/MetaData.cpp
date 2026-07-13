@@ -35,9 +35,6 @@ MetaData::MetaData(const std::string &name, int moduleID, mpi::communicator comm
     m_modulus = addIntParameter("modulus", "wrap around output value", -1);
 }
 
-MetaData::~MetaData()
-{}
-
 bool MetaData::compute()
 {
     auto obj = expect<Object>("grid_in");
@@ -133,7 +130,7 @@ bool MetaData::compute()
         species = "elem_type";
         if (unstr) {
             mapping = DataBase::Element;
-            tl = &unstr->tl()[0];
+            tl = unstr->tl().data();
         } else {
             sendError("ElementType requires UnstructuredGrid as input");
             return true;
@@ -147,7 +144,7 @@ bool MetaData::compute()
         species = "elem_num_faces";
         mapping = DataBase::Element;
         if (unstr) {
-            tl = &unstr->tl()[0];
+            tl = unstr->tl().data();
         }
         break;
     default:
@@ -222,7 +219,7 @@ bool MetaData::compute()
     }
 
 
-    out->addAttribute(attribute::Species, species);
+    out->describe(species, id());
     if (data)
         out->setMeta(data->meta());
     out->setMapping(mapping);

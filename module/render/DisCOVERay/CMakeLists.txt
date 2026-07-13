@@ -2,11 +2,11 @@ vistle_find_package(ZLIB)
 
 include(FindPackageHandleStandardArgs)
 set(EMBREE_MAJOR 4)
-vistle_find_package(embree 4.0)
+vistle_find_package(embree CONFIG 4.0)
 find_package_handle_standard_args(EMBREE DEFAULT_MSG EMBREE_LIBRARY EMBREE_INCLUDE_DIRS)
 if(NOT EMBREE_FOUND)
     set(EMBREE_MAJOR 3)
-    vistle_find_package(embree 3.0)
+    vistle_find_package(embree CONFIG 3.0)
     find_package_handle_standard_args(EMBREE DEFAULT_MSG EMBREE_LIBRARY EMBREE_INCLUDE_DIRS)
 endif()
 
@@ -34,7 +34,7 @@ endif()
 
 set(USE_TBB FALSE)
 if(OPENMP_FOUND)
-    use_openmp()
+
 elseif(TBB_FOUND)
     add_definitions(-DUSE_TBB)
     set(USE_TBB TRUE)
@@ -61,19 +61,19 @@ add_module(DisCOVERay ${description} ${RAY_HEADERS} ${RAY_SOURCES})
 
 target_link_libraries(
     DisCOVERay
-    DisCOVERay_ispc
-    ${BOOST_MPI}
-    vistle_module
-    vistle_renderer
-    vistle_rhr
-    vistle_config
-    ${ZLIB_LIBRARIES}
-    ${EMBREE_LIBRARY})
+    PRIVATE DisCOVERay_ispc
+            ${BOOST_MPI}
+            vistle_module
+            vistle_renderer
+            vistle_rhr
+            vistle_config
+            ${ZLIB_LIBRARIES}
+            ${EMBREE_LIBRARY})
 
 if(USE_LIBOMP AND LIBOMP)
-    target_link_libraries(DisCOVERay ${LIBOMP})
+    target_link_libraries(DisCOVERay PRIVATE OpenMP::OpenMP_CXX)
 endif()
 
 if(USE_TBB)
-    target_link_libraries(DisCOVERay TBB::tbb)
+    target_link_libraries(DisCOVERay PRIVATE TBB::tbb)
 endif()

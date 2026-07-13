@@ -2,6 +2,7 @@
 
 #include "message.h"
 #include "messages.h"
+#include "message/colormap.h"
 #include "messagerouter.h"
 #include "parameter.h"
 #include "port.h"
@@ -17,8 +18,6 @@
 
 //#define DEBUG
 
-namespace bi = boost::interprocess;
-
 namespace vistle {
 
 namespace {
@@ -26,6 +25,15 @@ const std::string unknown("(unknown)");
 }
 
 using message::Id;
+
+bool StateTracker::ColorMapKey::operator<(const ColorMapKey &other) const
+{
+#ifdef COLORS_BY_SOURCE
+    if (sourceModule != other.sourceModule)
+        return sourceModule < other.sourceModule;
+#endif
+    return species < other.species;
+}
 
 int StateTracker::Module::state() const
 {
@@ -69,6 +77,11 @@ void StateTracker::cancel()
     m_slaveCondition.notify_all();
 }
 
+bool StateTracker::cancelling() const
+{
+    return m_cancelling;
+}
+
 void StateTracker::setVerbose(bool verbose)
 {
     m_verbose = verbose;
@@ -76,7 +89,7 @@ void StateTracker::setVerbose(bool verbose)
 
 StateTracker::mutex &StateTracker::getMutex()
 {
-    return m_replyMutex;
+    return m_stateMutex;
 }
 
 void StateTracker::lock()
@@ -259,12 +272,22 @@ std::string StateTracker::getModuleDisplayName(int id) const
 {
     mutex_locker guard(m_stateMutex);
     RunningMap::const_iterator it = runningMap.find(id);
-    if (it != runningMap.end())
-        return it->second.displayName;
-    it = quitMap.find(id);
-    if (it != quitMap.end())
-        return it->second.displayName;
-    return std::string();
+    if (it == runningMap.end()) {
+        it = quitMap.find(id);
+        if (it == quitMap.end())
+            return std::string();
+    }
+    return it->second.displayName.empty() ? it->second.name : it->second.displayName;
+}
+
+std::string StateTracker::getModuleCategory(int id) const
+{
+    AvailableModule::Key key{getHub(id), getModuleName(id)};
+    auto mod = m_availableModules.find(key);
+    if (mod == m_availableModules.end()) {
+        return "";
+    }
+    return mod->second.category();
 }
 
 std::string StateTracker::getModuleDescription(int id) const
@@ -284,6 +307,16 @@ bool StateTracker::isCompound(int id)
     AvailableModule::Key key{getHub(id), getModuleName(id)};
     const auto av = m_availableModules.find(key);
     return av != m_availableModules.end() && av->second.isCompound();
+}
+
+bool StateTracker::isCachingInput(int id) const
+{
+    mutex_locker guard(m_stateMutex);
+    RunningMap::const_iterator it = runningMap.find(id);
+    if (it == runningMap.end()) {
+        return false;
+    }
+    return it->second.cachingInput;
 }
 
 
@@ -427,6 +460,34 @@ void StateTracker::appendModuleParameter(VistleState &state, const Module &m) co
         SetParameter setMax(id, name, param, Parameter::Maximum);
         setMax.setSenderId(id);
         appendMessage(state, setMax);
+
+        for (int c = 0; c < Parameter::ConfigurationType::NumConfigurationTypes; ++c) {
+            Parameter::ConfigurationType type = static_cast<Parameter::ConfigurationType>(c);
+            int value = param->configuration(type);
+            if (value != 0) {
+                ConfigureParameter cp(*param, type, value);
+                cp.setSenderId(id);
+                appendMessage(state, cp);
+            }
+        }
+    }
+}
+
+void StateTracker::appendModuleColor(VistleState &state, const Module &m) const
+{
+    using namespace vistle::message;
+    for (const auto &kcm: m.colormaps) {
+        const auto &cm = kcm.second;
+        auto id = m.id;
+        const std::string &species = cm.species;
+        Colormap colormap(species, cm.sourceModule);
+        colormap.setSenderId(id);
+        colormap.setBlendWithMaterial(cm.blendWithMaterial);
+        colormap.setRange(cm.min, cm.max);
+        Colormap::Payload pl(cm.rgba);
+        auto vec = addPayload(colormap, pl);
+        auto shvec = std::make_shared<buffer>(vec);
+        appendMessage(state, colormap, shvec);
     }
 }
 
@@ -532,7 +593,9 @@ StateTracker::VistleState StateTracker::getState() const
         msg.setArch(hub.arch);
         msg.setInfo(hub.info);
         msg.setVersion(hub.version);
-        appendMessage(state, msg);
+        auto pl = message::addPayload(msg, hub.addHubPayload);
+        auto shpl = std::make_shared<buffer>(pl);
+        appendMessage(state, msg, shpl);
     }
 
     // available modules
@@ -559,8 +622,9 @@ StateTracker::VistleState StateTracker::getState() const
         if (Id::isModule(id)) {
             appendModuleState(state, m);
         }
-        appendModuleParameter(state, m);
         appendModulePorts(state, m);
+        appendModuleParameter(state, m);
+        appendModuleColor(state, m);
         appendModuleInfo(state, m);
     }
 
@@ -710,7 +774,7 @@ bool StateTracker::handle(const message::Message &msg, const char *payload, size
     }
     case ADDHUB: {
         const auto &hub = msg.as<AddHub>();
-        handled = handlePriv(hub);
+        handled = handlePriv(hub, pl);
         break;
     }
     case REMOVEHUB: {
@@ -783,6 +847,11 @@ bool StateTracker::handle(const message::Message &msg, const char *payload, size
         handled = handlePriv(rp);
         break;
     }
+    case CHANGEPORTFLAGS: {
+        const auto &cpf = msg.as<ChangePortFlags>();
+        handled = handlePriv(cpf);
+        break;
+    }
     case ADDPARAMETER: {
         const auto &add = msg.as<AddParameter>();
         handled = handlePriv(add);
@@ -811,6 +880,11 @@ bool StateTracker::handle(const message::Message &msg, const char *payload, size
     case SETPARAMETERCHOICES: {
         const auto &choice = msg.as<SetParameterChoices>();
         handled = handlePriv(choice, pl);
+        break;
+    }
+    case CONFIGUREPARAMETER: {
+        const auto &config = msg.as<ConfigureParameter>();
+        handled = handlePriv(config);
         break;
     }
     case TRACE: {
@@ -915,6 +989,16 @@ bool StateTracker::handle(const message::Message &msg, const char *payload, size
         handled = handlePriv(m);
         break;
     }
+    case COLORMAP: {
+        const auto &m = msg.as<Colormap>();
+        handled = handlePriv(m, pl);
+        break;
+    }
+    case REMOVECOLORMAP: {
+        const auto &m = msg.as<RemoveColormap>();
+        handled = handlePriv(m);
+        break;
+    }
 
     case COVER:
     case CREATEMODULECOMPOUND:
@@ -1003,7 +1087,7 @@ void StateTracker::cleanQueue(int id)
 
 bool StateTracker::handlePriv(const message::RemoveHub &rm)
 {
-    std::lock_guard<mutex> locker(m_slaveMutex);
+    std::lock_guard<mutex> locker(m_stateMutex);
     int id = rm.id();
 
     for (StateObserver *o: m_observers) {
@@ -1022,9 +1106,9 @@ bool StateTracker::handlePriv(const message::RemoveHub &rm)
     return true;
 }
 
-bool StateTracker::handlePriv(const message::AddHub &hub)
+bool StateTracker::handlePriv(const message::AddHub &hub, const buffer &payload)
 {
-    std::lock_guard<mutex> locker(m_slaveMutex);
+    std::lock_guard<mutex> locker(m_stateMutex);
     for (auto &h: m_hubs) {
         if (h.id == hub.id()) {
             m_slaveCondition.notify_all();
@@ -1032,18 +1116,20 @@ bool StateTracker::handlePriv(const message::AddHub &hub)
         }
     }
     m_hubs.emplace_back(hub.id(), hub.name());
-    m_hubs.back().numRanks = hub.numRanks();
-    m_hubs.back().port = hub.port();
-    m_hubs.back().dataPort = hub.dataPort();
+    auto &h = m_hubs.back();
+    h.numRanks = hub.numRanks();
+    h.port = hub.port();
+    h.dataPort = hub.dataPort();
     if (hub.hasAddress())
-        m_hubs.back().address = hub.address();
-    m_hubs.back().logName = hub.loginName();
-    m_hubs.back().realName = hub.realName();
-    m_hubs.back().hasUi = hub.hasUserInterface();
-    m_hubs.back().systemType = hub.systemType();
-    m_hubs.back().arch = hub.arch();
-    m_hubs.back().info = hub.info();
-    m_hubs.back().version = hub.version();
+        h.address = hub.address();
+    h.logName = hub.loginName();
+    h.realName = hub.realName();
+    h.hasUi = hub.hasUserInterface();
+    h.systemType = hub.systemType();
+    h.arch = hub.arch();
+    h.info = hub.info();
+    h.version = hub.version();
+    h.addHubPayload = message::getPayload<message::AddHub::Payload>(payload);
 
     // for per-hub parameters
     Module hubMod(hub.id(), hub.id());
@@ -1522,11 +1608,28 @@ bool StateTracker::handlePriv(const message::SetParameter &setParam)
             if (param) {
                 setParam.apply(param);
                 handled = true;
+
+                if (message::Id::isModule(id) && name == "cache_mode") {
+                    if (auto cm = dynamic_pointer_cast<const IntParameter>(param)) {
+                        auto &mod = runningMap.find(id)->second;
+                        mod.cachingInput = cm->getValue() == 1 || cm->getValue() == 2;
+                    }
+                }
             }
         }
     } else {
-        //this message has to processed by the module first, we do not have to do anything
-        //CERR << "reject based on id: " << setParam << std::endl;
+        if (Id::isModule(id)) {
+            auto it = runningMap.find(id);
+            if (it == runningMap.end()) {
+                //CERR << "rejected: module not found: " << setParam << std::endl;
+                return false;
+            }
+            auto param = getParameter(id, name);
+            if (!param) {
+                //CERR << "rejected: parameter not found: " << setParam << std::endl;
+                return false;
+            }
+        }
         return true;
     }
 
@@ -1564,6 +1667,28 @@ bool StateTracker::handlePriv(const message::SetParameterChoices &choices, const
 
     for (StateObserver *o: m_observers) {
         o->parameterChoicesChanged(choices.senderId(), choices.getName());
+    }
+
+    return true;
+}
+
+bool StateTracker::handlePriv(const message::ConfigureParameter &config)
+{
+    mutex_locker guard(m_stateMutex);
+    const int senderId = config.senderId();
+    if (runningMap.find(senderId) == runningMap.end())
+        return false;
+
+    auto p = getParameter(config.senderId(), config.getName());
+    if (!p)
+        return false;
+    p->setConfiguration(config.configType(), config.value());
+
+    // CERR << "config changed for " << config.getModuleId() << ":" << config.getName() << ": #"
+    //      << Parameter::toString(config.configType()) << " : " << config.value() << std::endl;
+
+    for (StateObserver *o: m_observers) {
+        o->parameterConfigChanged(senderId, config.getName(), config.configType());
     }
 
     return true;
@@ -1639,6 +1764,64 @@ bool StateTracker::handlePriv(const message::BarrierReached &barrReached)
     return true;
 }
 
+bool StateTracker::handlePriv(const message::Colormap &colormap, const buffer &payload)
+{
+    auto id = colormap.senderId();
+    auto it = runningMap.find(id);
+    if (it == runningMap.end()) {
+        it = quitMap.find(id);
+        assert(it != quitMap.end());
+        return false;
+    }
+
+    auto pl = message::getPayload<message::Colormap::Payload>(payload);
+
+    auto &mod = it->second;
+    auto &cmaps = mod.colormaps;
+    ColorMapKey key{colormap.source(), colormap.species()};
+    auto &cm = cmaps[key];
+    cm.species = colormap.species();
+    cm.sourceModule = colormap.source();
+    cm.blendWithMaterial = colormap.blendWithMaterial();
+    cm.min = colormap.min();
+    cm.max = colormap.max();
+    cm.rgba = pl.rgba;
+
+    for (StateObserver *o: m_observers) {
+        o->colormap(id, cm.sourceModule, cm.species, std::array<vistle::Float, 2>{cm.min, cm.max}, &cm.rgba);
+    }
+
+    return true;
+}
+
+bool StateTracker::handlePriv(const message::RemoveColormap &rcm)
+{
+    auto id = rcm.senderId();
+    auto it = runningMap.find(id);
+    if (it == runningMap.end()) {
+        it = quitMap.find(id);
+        assert(it != quitMap.end());
+        if (it == quitMap.end())
+            return false;
+    }
+
+    auto &mod = it->second;
+    auto &cmaps = mod.colormaps;
+    ColorMapKey key;
+    key.species = rcm.species();
+    key.sourceModule = rcm.source();
+
+    for (StateObserver *o: m_observers) {
+        o->colormap(id, key.sourceModule, key.species, std::array<vistle::Float, 2>{0, 0}, nullptr);
+    }
+
+    if (auto cit = cmaps.find(key); cit != cmaps.end()) {
+        cmaps.erase(cit);
+    }
+
+    return true;
+}
+
 std::string StateTracker::barrierInfo(const message::uuid_t &uuid) const
 {
     auto it = m_barriers.find(uuid);
@@ -1682,6 +1865,18 @@ bool StateTracker::handlePriv(const message::RemovePort &destroyPort)
 
     return true;
 }
+
+bool StateTracker::handlePriv(const message::ChangePortFlags &changePortFlags)
+{
+    mutex_locker guard(m_stateMutex);
+    if (portTracker()) {
+        Port p = changePortFlags.getPort();
+        portTracker()->setPortFlags(p, static_cast<Port::Flags>(p.flags()));
+    }
+
+    return true;
+}
+
 
 bool StateTracker::handlePriv(const message::ReplayFinished &reset)
 {
@@ -1929,7 +2124,7 @@ std::shared_ptr<Parameter> StateTracker::getParameter(int id, const std::string 
 
 bool StateTracker::registerRequest(const message::uuid_t &uuid)
 {
-    std::lock_guard<mutex> locker(m_replyMutex);
+    std::lock_guard<mutex> locker(m_stateMutex);
 
     auto it = m_outstandingReplies.find(uuid);
     if (it != m_outstandingReplies.end()) {
@@ -1944,12 +2139,10 @@ bool StateTracker::registerRequest(const message::uuid_t &uuid)
 
 std::shared_ptr<message::Buffer> StateTracker::waitForReply(const message::uuid_t &uuid)
 {
-    std::unique_lock<mutex> locker(m_replyMutex);
+    std::unique_lock<mutex> locker(m_stateMutex);
     std::shared_ptr<message::Buffer> ret = removeRequest(uuid);
-    while (!ret && !m_quitting) {
+    while (!ret && !m_quitting && !m_cancelling) {
         m_replyCondition.wait(locker);
-        if (m_cancelling)
-            break;
         ret = removeRequest(uuid);
     }
     return ret;
@@ -1970,7 +2163,7 @@ std::shared_ptr<message::Buffer> StateTracker::removeRequest(const message::uuid
 
 bool StateTracker::registerReply(const message::uuid_t &uuid, const message::Message &msg)
 {
-    std::lock_guard<mutex> locker(m_replyMutex);
+    std::lock_guard<mutex> locker(m_stateMutex);
     auto it = m_outstandingReplies.find(uuid);
     if (it == m_outstandingReplies.end()) {
         return false;
@@ -1992,7 +2185,7 @@ bool StateTracker::registerReply(const message::uuid_t &uuid, const message::Mes
 
 std::vector<int> StateTracker::waitForSlaveHubs(size_t count)
 {
-    std::unique_lock<mutex> locker(m_slaveMutex);
+    std::unique_lock<mutex> locker(m_stateMutex);
     auto hubIds = getSlaveHubs();
     while (hubIds.size() < count) {
         m_slaveCondition.wait(locker);
@@ -2030,7 +2223,7 @@ std::vector<int> StateTracker::waitForSlaveHubs(const std::vector<std::string> &
         return found == names.size();
     };
 
-    std::unique_lock<mutex> locker(m_slaveMutex);
+    std::unique_lock<mutex> locker(m_stateMutex);
     std::vector<int> ids;
     while (!findAll(names, ids)) {
         m_slaveCondition.wait(locker);
@@ -2038,16 +2231,16 @@ std::vector<int> StateTracker::waitForSlaveHubs(const std::vector<std::string> &
     return ids;
 }
 
-void StateTracker::registerObserver(StateObserver *observer) const
+bool StateTracker::registerObserver(StateObserver *observer) const
 {
     mutex_locker guard(m_stateMutex);
-    m_observers.insert(observer);
+    return m_observers.insert(observer).second;
 }
 
-void StateTracker::unregisterObserver(StateObserver *observer) const
+bool StateTracker::unregisterObserver(StateObserver *observer) const
 {
     mutex_locker guard(m_stateMutex);
-    m_observers.erase(observer);
+    return m_observers.erase(observer) > 0;
 }
 
 ParameterSet StateTracker::getConnectedParameters(const Parameter &param, bool onlyDirect) const
@@ -2362,6 +2555,9 @@ void StateObserver::parameterValueChanged(int moduleId, const std::string &param
 {}
 void StateObserver::parameterChoicesChanged(int moduleId, const std::string &parameterName)
 {}
+void StateObserver::parameterConfigChanged(int moduleId, const std::string &parameterName,
+                                           Parameter::ConfigurationType configType)
+{}
 void StateObserver::deleteParameter(int moduleId, const std::string &parameterName)
 {}
 
@@ -2381,6 +2577,9 @@ void StateObserver::info(const std::string &text, message::SendText::TextType te
 {}
 void StateObserver::itemInfo(const std::string &text, message::ItemInfo::InfoType type, int senderId,
                              const std::string &port)
+{}
+void StateObserver::colormap(int moduleId, int source, const std::string &species,
+                             const std::array<vistle::Float, 2> &range, const std::vector<vistle::RGBA> *rgba)
 {}
 void StateObserver::portState(vistle::message::ItemInfo::PortState state, int senderId, const std::string &port)
 {}

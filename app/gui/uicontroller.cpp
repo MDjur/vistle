@@ -134,6 +134,7 @@ UiController::UiController(int argc, char *argv[], QObject *parent): QObject(par
     m_mainWindow->dataFlowView()->setScene(m_scene);
     m_mainWindow->dataFlowView()->addToToolBar(m_mainWindow->toolBar(), m_mainWindow->layerWidgetPosition());
     connect(m_mainWindow->dataFlowView(), SIGNAL(executeDataFlow()), SLOT(executeDataFlowNetwork()));
+    connect(m_mainWindow->dataFlowView(), SIGNAL(updateDataFlow()), SLOT(updateDataFlowNetwork()));
     connect(m_mainWindow->dataFlowView(), SIGNAL(visibleLayerChanged(int)), m_scene, SLOT(visibleLayerChanged(int)));
     connect(m_mainWindow->parameters(), &Parameters::highlightModule, m_scene, &DataFlowNetwork::highlightModule);
     connect(m_mainWindow->parameters(), &Parameters::disconnectParameters, this,
@@ -150,6 +151,7 @@ UiController::UiController(int argc, char *argv[], QObject *parent): QObject(par
     connect(m_mainWindow, SIGNAL(saveDataFlowOnGui()), SLOT(saveDataFlowNetworkOnGui()));
     connect(m_mainWindow, SIGNAL(saveDataFlowOnHub()), SLOT(saveDataFlowNetworkOnHub()));
     connect(m_mainWindow, SIGNAL(executeDataFlow()), SLOT(executeDataFlowNetwork()));
+    connect(m_mainWindow, SIGNAL(updateDataFlow()), SLOT(updateDataFlowNetwork()));
     connect(m_mainWindow, SIGNAL(connectVistle()), SLOT(connectVistle()));
     connect(m_mainWindow, SIGNAL(showSessionUrl()), SLOT(showConnectionInfo()));
     connect(m_mainWindow, SIGNAL(copySessionUrl()), SLOT(copyConnectionInfo()));
@@ -163,8 +165,6 @@ UiController::UiController(int argc, char *argv[], QObject *parent): QObject(par
     connect(m_mainWindow, SIGNAL(zoomAll()), m_mainWindow->dataFlowView(), SLOT(zoomAll()));
     connect(m_mainWindow, SIGNAL(aboutQt()), SLOT(aboutQt()));
     connect(m_mainWindow, SIGNAL(aboutVistle()), SLOT(aboutVistle()));
-    connect(m_mainWindow, SIGNAL(aboutLicense()), SLOT(aboutLicense()));
-    connect(m_mainWindow, SIGNAL(aboutIcons()), SLOT(aboutIcons()));
     connect(m_mainWindow, SIGNAL(snapToGridChanged(bool)), m_mainWindow->dataFlowView(), SLOT(snapToGridChanged(bool)));
 
     connect(m_scene, SIGNAL(selectionChanged()), SLOT(moduleSelectionChanged()));
@@ -198,6 +198,8 @@ UiController::UiController(int argc, char *argv[], QObject *parent): QObject(par
             SLOT(setOutputStreaming(int, bool)));
     connect(&m_observer, SIGNAL(itemInfo_s(QString, int, int, QString)), m_scene,
             SLOT(itemInfoChanged(QString, int, int, QString)));
+    connect(&m_observer, SIGNAL(colormap_s(int, int, QString, Range, const std::vector<vistle::RGBA> *)), m_scene,
+            SLOT(colormapChanged(int, int, QString, Range, const std::vector<vistle::RGBA> *)), Qt::QueuedConnection);
     connect(&m_observer, SIGNAL(portState_s(int, int, QString)), m_scene, SLOT(portStateChanged(int, int, QString)));
     connect(&m_observer, SIGNAL(newPort_s(int, QString)), m_scene, SLOT(newPort(int, QString)));
     connect(&m_observer, SIGNAL(deletePort_s(int, QString)), m_scene, SLOT(deletePort(int, QString)));
@@ -271,6 +273,12 @@ UiController::UiController(int argc, char *argv[], QObject *parent): QObject(par
             mod->deleteModule();
         }
     });
+    connect(m_mainWindow->moduleView(), &ModuleView::setDefaultValues, [this](int id) {
+        auto mod = m_scene->findModule(id);
+        if (mod) {
+            mod->setParameterDefaults();
+        }
+    });
     connect(m_mainWindow->moduleView(), &ModuleView::toggleOutputStreaming, [this](int id, bool enable) {
         auto mod = m_scene->findModule(id);
         if (mod) {
@@ -282,6 +290,11 @@ UiController::UiController(int argc, char *argv[], QObject *parent): QObject(par
         if (mod) {
             mod->replayOutput();
         }
+    });
+    connect(m_mainWindow->moduleView(), &ModuleView::help, [this](int id) {
+        auto cat = QString::fromStdString(m_scene->state().getModuleCategory(id)).toLower();
+        auto mod = QString::fromStdString(m_scene->state().getModuleName(id));
+        QDesktopServices::openUrl(QUrl(QString("https://vistle.io/module/%0/%1/%1.html").arg(cat, mod)));
     });
 
     m_mainWindow->show();
@@ -372,6 +385,8 @@ void UiController::quitRequested(bool &allowed)
 bool UiController::checkModified(const QString &reason)
 {
     if (m_observer.modificationCount() == 0 && !m_modified)
+        return true;
+    if (getenv("COVER_TERMINATE_SESSION"))
         return true;
 
     std::cerr << "modified: " << m_modified << ", modification count: " << m_observer.modificationCount() << std::endl;
@@ -526,7 +541,12 @@ void UiController::saveDataFlowNetworkOnHub(const QString &pathname)
 
 void UiController::executeDataFlowNetwork()
 {
-    m_vistleConnection->executeSources();
+    m_vistleConnection->executeSources(false);
+}
+
+void UiController::updateDataFlowNetwork()
+{
+    m_vistleConnection->executeSources(true);
 }
 
 void UiController::connectVistle()
@@ -601,7 +621,7 @@ void UiController::parameterValueChanged(int moduleId, QString parameterName)
 {
 #if 0
    QString text = "Parameter value changed on ID: " + QString::number(moduleId) + ":" + parameterName;
-   m_console->appendDebug(text);
+   m_mainWindow->m_console->appendDebug(text);
 #endif
     if (moduleId != vistle::message::Id::Vistle)
         return;
@@ -669,34 +689,12 @@ void UiController::setModified(bool modified)
     m_modified = modified;
 }
 
-void UiController::about(const char *title, const char *filename)
+void UiController::aboutVistle()
 {
     QDialog *aboutDialog = new QDialog;
     ::Ui::AboutDialog *ui = new ::Ui::AboutDialog;
     ui->setupUi(aboutDialog);
-    aboutDialog->setWindowTitle(title);
-
-    QFile file(filename);
-    if (file.open(QIODevice::ReadOnly)) {
-        QString data(file.readAll());
-        if (QString(filename).endsWith(".md")) {
-#if QT_VERSION >= 0x051400
-            ui->textEdit->setMarkdown(data);
-#else
-            ui->textEdit->setPlainText(data);
-#endif
-        } else {
-            ui->textEdit->setPlainText(data);
-        }
-    }
-    ui->textEdit->setSearchPaths(QStringList{":/aboutData"});
-    ui->textEdit->setWordWrapMode(QTextOption::WordWrap);
-#if 0
-    connect(ui->textEdit, &QTextBrowser::sourceChanged, [&ui](const QUrl &url) {
-        bool isText = url.path().endsWith(".txt");
-        ui->textEdit->setWordWrapMode(isText ? QTextOption::NoWrap : QTextOption::WordWrap);
-    });
-#endif
+    aboutDialog->setWindowTitle("About Vistle");
 
     QString text =
         QString("Welcome to scientific visualization with <a href='https://vistle.io/'>Vistle</a> version %1!")
@@ -707,22 +705,55 @@ void UiController::about(const char *title, const char *filename)
     ui->label->setTextInteractionFlags(Qt::TextBrowserInteraction | Qt::LinksAccessibleByMouse);
     ui->label->setOpenExternalLinks(true);
 
+    std::vector<std::pair<QTextBrowser *, const char *>> edits;
+    edits.emplace_back(ui->vistleEdit, ":/aboutData/Vistle.md");
+    edits.emplace_back(ui->licenseEdit, ":/aboutData/LICENSE.txt");
+    edits.emplace_back(ui->iconsEdit, ":/aboutData/icons.md");
+    edits.emplace_back(ui->thirdEdit, ":/aboutData/3rd-party.txt");
+
+    for (auto [edit, source]: edits) {
+        edit->setSearchPaths(QStringList{":/aboutData"});
+        edit->setWordWrapMode(QTextOption::WordWrap);
+        edit->setTextInteractionFlags(Qt::TextBrowserInteraction | Qt::LinksAccessibleByMouse);
+        edit->setOpenLinks(false);
+
+        QFile file(source);
+        if (file.open(QIODevice::ReadOnly)) {
+            QString data(file.readAll());
+            if (QString(source).endsWith(".md")) {
+#if QT_VERSION >= 0x051400
+                edit->setMarkdown(data);
+#else
+                edit->setPlainText(data);
+#endif
+            } else {
+                edit->setPlainText(data);
+            }
+        }
+
+        connect(edit, &QTextBrowser::anchorClicked, [ui](const QUrl &url) {
+            QString link = url.toString();
+            if (url.scheme() == "vistle" && url.host() == "about") {
+                int idx = -1;
+                if (url.path() == "/license") {
+                    idx = ui->tabWidget->indexOf(ui->license);
+                } else if (url.path() == "/3rdparty") {
+                    idx = ui->tabWidget->indexOf(ui->third);
+                } else if (url.path() == "/icons") {
+                    idx = ui->tabWidget->indexOf(ui->icons);
+                } else {
+                    idx = ui->tabWidget->indexOf(ui->vistle);
+                }
+                if (idx >= 0) {
+                    ui->tabWidget->setCurrentIndex(idx);
+                }
+            } else {
+                QDesktopServices::openUrl(url);
+            }
+        });
+    }
+
     aboutDialog->exec();
-}
-
-void UiController::aboutVistle()
-{
-    about("About Vistle", ":/aboutData/Vistle.md");
-}
-
-void UiController::aboutLicense()
-{
-    about("License", ":/aboutData/LICENSE.txt");
-}
-
-void UiController::aboutIcons()
-{
-    about("Font Awesome Icons", ":/aboutData/icons.md");
 }
 
 void UiController::aboutQt()

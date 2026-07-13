@@ -1,3 +1,4 @@
+#include <memory>
 #include <vistle/util/boost_interprocess_config.h>
 #include <boost/interprocess/exceptions.hpp>
 
@@ -24,7 +25,9 @@
 #include <vistle/manager/communicator.h>
 #include <vistle/manager/clustermanager.h>
 #include <vistle/manager/run_on_main_thread.h>
-
+#include <vistle/config/access.h>
+#include <vistle/util/hostname.h>
+#include <vistle/util/directory.h>
 
 #include <osgGA/GUIEventHandler>
 #include <osgViewer/Viewer>
@@ -78,6 +81,7 @@ private:
 
     std::thread m_thread;
     std::atomic<bool> m_done = false;
+    std::unique_ptr<vistle::config::Access> m_configAccess;
 };
 
 template<>
@@ -146,6 +150,9 @@ bool VistleManagerPlugin::init()
         return false;
     }
 
+    m_configAccess = std::make_unique<vistle::config::Access>(vistle::hostname(), vistle::clustername(), m_comm.rank());
+    m_configAccess->setPrefix(Directory().prefix());
+
     if (!cover->visMenu) {
         cover->visMenu = new ui::Menu("Vistle", this);
 
@@ -162,22 +169,24 @@ bool VistleManagerPlugin::init()
     }
 
     std::string hostname;
-    unsigned short port = 0, dataport = 0;
+    unsigned short port = 0, dataport = 0, datamgrport;
     std::stringstream str(conn);
-    str >> hostname >> port >> dataport;
-    std::cerr << "connecting to hub " << hostname << ":" << port << ", data port: " << dataport << std::endl;
+    str >> hostname >> port >> dataport >> datamgrport;
+    std::cerr << "connecting to hub " << hostname << ":" << port << ", data port: " << dataport
+              << ", data manager port: " << datamgrport << std::endl;
 
     std::vector<std::string> args;
     args.push_back("COVER");
     args.push_back(hostname);
     args.push_back(std::to_string(port));
     args.push_back(std::to_string(dataport));
+    args.push_back(std::to_string(datamgrport));
 
     m_thread = std::thread([args, this]() {
         setThreadName("vistle:manager");
 
         try {
-            vistle::registerTypes();
+            vistle::initializeTypes();
             std::vector<char *> argv;
             for (auto &a: args) {
                 argv.push_back(const_cast<char *>(a.data()));
@@ -227,7 +236,7 @@ bool VistleManagerPlugin::destroy()
 void VistleManagerPlugin::notify(coVRPlugin::NotificationLevel level, const char *message)
 {
     std::vector<char> text(strlen(message) + 1);
-    memcpy(&text[0], message, text.size());
+    memcpy(text.data(), message, text.size());
     if (text.size() > 1 && text[text.size() - 2] == '\n')
         text[text.size() - 2] = '\0';
     if (text[0] == '\0')

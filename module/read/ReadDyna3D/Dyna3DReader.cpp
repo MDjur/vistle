@@ -27,14 +27,10 @@
 
 #define SENDINFO
 
-#ifdef _WIN32
-#include <io.h>
-#include <fcntl.h>
-#endif
-
 #include "Dyna3DReader.h"
 #include <vistle/util/byteswap.h>
 #include <vistle/core/unstr.h>
+#include <vistle/util/fileio.h>
 #include <iostream>
 #include <vistle/util/filesystem.h>
 #include <vistle/util/enum.h>
@@ -42,11 +38,7 @@
 namespace fs = vistle::filesystem;
 using namespace vistle;
 
-#ifdef _WIN32
-const int OpenFlags = O_RDONLY | O_BINARY;
-#else
 const int OpenFlags = O_RDONLY;
-#endif
 
 // clang-format off
 DEFINE_ENUM_WITH_STRING_CONVERSIONS(
@@ -1572,7 +1564,7 @@ int Dyna3DReader<wordsize, INTEGER, REAL>::grecaddr_(INTEGER i, INTEGER istart, 
         *iz = tauio_1.nrin - (itrecn - 1) * tauio_1.irl;
         if (tauio_1.itrecin != itrecn) {
             tauio_1.itrecin = itrecn;
-            if (lseek(infile, (itrecn - 1) * sizeof(tauio_1.tau), SEEK_SET) >= 0) {
+            if (file::seek(infile, (itrecn - 1) * sizeof(tauio_1.tau), SEEK_SET) >= 0) {
                 *irdst = ::read(infile, tauio_1.tau, sizeof(tauio_1.tau)) - sizeof(tauio_1.tau);
 
                 tauio_1.taulength = *irdst + sizeof(tauio_1.tau) / sizeof(WORD);
@@ -2206,12 +2198,12 @@ void Dyna3DReader<wordsize, INTEGER, REAL>::createGeometry(Reader::Token &token,
         UnstructuredGrid::ptr grid_out(new UnstructuredGrid(numelem[ID], numcon[ID], numcoo[ID]));
         grid_out->addAttribute(attribute::Id, std::to_string(ID + 1));
         grid_out->addAttribute(attribute::Part, std::to_string(Materials[ID]));
-        auto el = &grid_out->el()[0];
-        auto cl = &grid_out->cl()[0];
-        auto tl = &grid_out->tl()[0];
-        auto x_c = &grid_out->x()[0];
-        auto y_c = &grid_out->y()[0];
-        auto z_c = &grid_out->z()[0];
+        auto el = grid_out->el().data();
+        auto cl = grid_out->cl().data();
+        auto tl = grid_out->tl().data();
+        auto x_c = grid_out->x().data();
+        auto y_c = grid_out->y().data();
+        auto z_c = grid_out->z().data();
 
         // initialize element numbering
         int elemNo = 0; // COVISE element list entry
@@ -2401,12 +2393,12 @@ void Dyna3DReader<wordsize, INTEGER, REAL>::createStateObjects(vistle::Reader::T
 
         UnstructuredGrid::ptr grid_out(
             new UnstructuredGrid(numelem[ID] - delElem[ID], numcon[ID] - delCon[ID], numcoo[ID]));
-        auto el = &grid_out->el()[0];
-        auto cl = &grid_out->cl()[0];
-        auto tl = &grid_out->tl()[0];
-        auto x_c = &grid_out->x()[0];
-        auto y_c = &grid_out->y()[0];
-        auto z_c = &grid_out->z()[0];
+        auto el = grid_out->el().data();
+        auto cl = grid_out->cl().data();
+        auto tl = grid_out->tl().data();
+        auto x_c = grid_out->x().data();
+        auto y_c = grid_out->y().data();
+        auto z_c = grid_out->z().data();
 
         grid_out->addAttribute(attribute::Id, std::to_string(ID + 1));
         grid_out->addAttribute(attribute::Part, std::to_string(Materials[ID]));
@@ -2415,9 +2407,9 @@ void Dyna3DReader<wordsize, INTEGER, REAL>::createStateObjects(vistle::Reader::T
         Scalar *vx_out = nullptr, *vy_out = nullptr, *vz_out = nullptr;
         if (nodalDataType != No_Node_Data) {
             Vertex_out.reset(new Vec<Scalar, 3>(numcoo[ID]));
-            vx_out = &Vertex_out->x()[0];
-            vy_out = &Vertex_out->y()[0];
-            vz_out = &Vertex_out->z()[0];
+            vx_out = Vertex_out->x().data();
+            vy_out = Vertex_out->y().data();
+            vz_out = Vertex_out->z().data();
         }
 
         Vec<Scalar>::ptr Scalar_out;
@@ -2428,7 +2420,7 @@ void Dyna3DReader<wordsize, INTEGER, REAL>::createStateObjects(vistle::Reader::T
             } else {
                 Scalar_out.reset(new Vec<Scalar>(numelem[ID] - delElem[ID]));
             }
-            s_el = &Scalar_out->x()[0];
+            s_el = Scalar_out->x().data();
         }
 
         // initialize element numbering
@@ -2741,7 +2733,7 @@ void Dyna3DReader<wordsize, INTEGER, REAL>::createStateObjects(vistle::Reader::T
             Vertex_out->setRealTime(m_currentTime);
             Vertex_out->setMapping(DataBase::Vertex);
             Vertex_out->setGrid(grid_out);
-            Vertex_out->addAttribute(attribute::Species, toString(nodalDataType));
+            Vertex_out->describe(toString(nodalDataType), m_module->id());
             token.applyMeta(Vertex_out);
             token.addObject(vectorPort, Vertex_out);
         }
@@ -2751,7 +2743,7 @@ void Dyna3DReader<wordsize, INTEGER, REAL>::createStateObjects(vistle::Reader::T
             Scalar_out->setRealTime(m_currentTime);
             Scalar_out->setMapping(DataBase::Element);
             Scalar_out->setGrid(grid_out);
-            Scalar_out->addAttribute(attribute::Species, toString(elementDataType));
+            Scalar_out->describe(toString(elementDataType), m_module->id());
             token.applyMeta(Scalar_out);
             token.addObject(scalarPort, Scalar_out);
         }

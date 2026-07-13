@@ -13,7 +13,6 @@ class WeldVertices: public vistle::Module {
 
 public:
     WeldVertices(const std::string &name, int moduleID, mpi::communicator comm);
-    ~WeldVertices();
 
 private:
     bool compute(const std::shared_ptr<vistle::BlockTask> &task) const override;
@@ -33,9 +32,6 @@ WeldVertices::WeldVertices(const std::string &name, int moduleID, mpi::communica
             setPortOptional(m_in[i], true);
     }
 }
-
-WeldVertices::~WeldVertices()
-{}
 
 struct Point {
     Point(Scalar x, Scalar y, Scalar z, Index v, const std::vector<const Scalar *> &floats)
@@ -269,13 +265,13 @@ bool WeldVertices::compute(const std::shared_ptr<BlockTask> &task) const
         return true;
     }
 
-    const auto ix = &coord->x()[0];
-    const auto iy = &coord->y()[0];
-    const auto iz = &coord->z()[0];
+    const auto ix = coord->x().data();
+    const auto iy = coord->y().data();
+    const auto iz = coord->z().data();
     ncoord->setSize(remap.size());
-    auto nx = &ncoord->x()[0];
-    auto ny = &ncoord->y()[0];
-    auto nz = &ncoord->z()[0];
+    auto nx = ncoord->x().data();
+    auto ny = ncoord->y().data();
+    auto nz = ncoord->z().data();
     for (Index i = 0; i < remap.size(); ++i) {
         nx[i] = ix[remap[i]];
         ny[i] = iy[remap[i]];

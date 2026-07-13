@@ -7,6 +7,7 @@
 #include "port.h"
 #include "shm.h"
 #include <cassert>
+#include <algorithm>
 
 #include <boost/uuid/random_generator.hpp>
 #include <boost/uuid/nil_generator.hpp>
@@ -21,18 +22,14 @@
 
 #include <algorithm>
 
+#include "message/colormap.h"
+
 namespace vistle {
 namespace message {
 
-template<typename T>
-static T min(T a, T b)
-{
-    return a < b ? a : b;
-}
-
 #define COPY_STRING(dst, src) \
     do { \
-        const size_t size = min(src.size(), dst.size() - 1); \
+        const size_t size = std::min(src.size(), dst.size() - 1); \
         src.copy(dst.data(), size); \
         dst[size] = '\0'; \
         assert(src.size() < dst.size()); \
@@ -43,12 +40,15 @@ template V_COREEXPORT buffer addPayload<SendText::Payload>(Message &message, con
 template V_COREEXPORT buffer addPayload<ItemInfo::Payload>(Message &message, const ItemInfo::Payload &payload);
 template V_COREEXPORT buffer addPayload<SetParameterChoices::Payload>(Message &message,
                                                                       const SetParameterChoices::Payload &payload);
-
+template V_COREEXPORT buffer addPayload<AddHub::Payload>(Message &message, const AddHub::Payload &payload);
+template V_COREEXPORT buffer addPayload<Execute::Payload>(Message &message, const Execute::Payload &payload);
 
 template V_COREEXPORT std::string getPayload(const buffer &data);
 template V_COREEXPORT SendText::Payload getPayload(const buffer &data);
 template V_COREEXPORT ItemInfo::Payload getPayload(const buffer &data);
 template V_COREEXPORT SetParameterChoices::Payload getPayload(const buffer &data);
+template V_COREEXPORT AddHub::Payload getPayload(const buffer &data);
+template V_COREEXPORT Execute::Payload getPayload(const buffer &data);
 
 Identify::Identify(const std::string &name)
 : m_identity(Identity::REQUEST)
@@ -96,7 +96,7 @@ Identify::Identify(const Identify &request, Identity id, int rank)
     setReferrer(request.uuid());
     m_session_data = request.m_session_data;
 
-    assert(id == Identify::LOCALBULKDATA || id == Identify::REMOTEBULKDATA);
+    assert(id == Identify::LOCALBULKDATA || id == Identify::REMOTEBULKDATA || id == Identify::DIRECTBULKDATA);
 
     memset(m_name.data(), 0, m_name.size());
 
@@ -230,7 +230,13 @@ int Identify::tunnelStreamNumber() const
 }
 
 AddHub::AddHub(int id, const std::string &name)
-: m_id(id), m_port(0), m_dataPort(0), m_addrType(AddHub::Unspecified), m_hasUserInterface(false), m_hasVrb(false)
+: m_id(id)
+, m_port(0)
+, m_dataPort(0)
+, m_dataManagerPort(0)
+, m_addrType(AddHub::Unspecified)
+, m_hasUserInterface(false)
+, m_hasVrb(false)
 {
     COPY_STRING(m_name, name);
     memset(m_loginName.data(), 0, m_loginName.size());
@@ -238,6 +244,29 @@ AddHub::AddHub(int id, const std::string &name)
     memset(m_address.data(), 0, m_address.size());
     memset(m_info.data(), 0, m_info.size());
     memset(m_version.data(), 0, m_version.size());
+}
+
+AddHub::Payload::Payload()
+{}
+
+AddHub::Payload::Payload(const std::vector<std::string> &hubAddresses,
+                         const std::vector<std::vector<std::string>> &rankAddresses)
+: hubAddresses(hubAddresses), rankAddresses(rankAddresses)
+{}
+
+AddHub::Payload::Payload(const std::vector<std::vector<std::string>> &rankAddresses): rankAddresses(rankAddresses)
+{}
+
+AddHub::Payload::Payload(const std::map<int, std::vector<boost::asio::ip::address>> &rankAddresses)
+{
+    for (const auto &[rank, addresses]: rankAddresses) {
+        if (this->rankAddresses.size() <= rank) {
+            this->rankAddresses.resize(rank + 1);
+        }
+        for (const auto &address: addresses) {
+            this->rankAddresses[rank].push_back(address.to_string());
+        }
+    }
 }
 
 int AddHub::id() const
@@ -283,6 +312,11 @@ unsigned short AddHub::port() const
 unsigned short AddHub::dataPort() const
 {
     return m_dataPort;
+}
+
+unsigned short AddHub::dataManagerPort() const
+{
+    return m_dataManagerPort;
 }
 
 AddHub::AddressType AddHub::addressType() const
@@ -334,6 +368,11 @@ void AddHub::setPort(unsigned short port)
 void AddHub::setDataPort(unsigned short port)
 {
     m_dataPort = port;
+}
+
+void AddHub::setDataManagerPort(unsigned short port)
+{
+    m_dataManagerPort = port;
 }
 
 void AddHub::setAddress(boost::asio::ip::address addr)
@@ -698,11 +737,21 @@ bool Screenshot::quit() const
 }
 
 Execute::Execute(Execute::What what, const int module)
-: m_allRanks(false), module(module), m_what(what), m_realtime(0.), m_animationStepDuration(0.)
+: m_allRanks(false)
+, module(module)
+, m_onlyWithChangedParameters(false)
+, m_what(what)
+, m_realtime(0.)
+, m_animationStepDuration(0.)
 {}
 
 Execute::Execute(const int module, double realtime, double stepsize)
-: m_allRanks(false), module(module), m_what(ComputeExecute), m_realtime(realtime), m_animationStepDuration(stepsize)
+: m_allRanks(false)
+, module(module)
+, m_onlyWithChangedParameters(false)
+, m_what(ComputeExecute)
+, m_realtime(realtime)
+, m_animationStepDuration(stepsize)
 {}
 
 void Execute::setModule(int m)
@@ -713,6 +762,16 @@ void Execute::setModule(int m)
 int Execute::getModule() const
 {
     return module;
+}
+
+void Execute::setOnlyWithChangedParameters(bool only)
+{
+    m_onlyWithChangedParameters = only;
+}
+
+bool Execute::onlyWithChangedParameters() const
+{
+    return m_onlyWithChangedParameters;
 }
 
 bool Execute::allRanks() const
@@ -784,6 +843,18 @@ RemovePort::RemovePort(const Port &port)
 Port RemovePort::getPort() const
 {
     return Port(senderId(), m_name.data(), Port::ANY);
+}
+
+ChangePortFlags::ChangePortFlags(const Port &port, int flags): m_flags(flags)
+{
+    COPY_STRING(m_name, port.getName());
+}
+
+Port ChangePortFlags::getPort() const
+{
+    Port p(senderId(), m_name.data(), Port::Type::ANY, m_flags);
+    p.setFlags(m_flags);
+    return p;
 }
 
 AddObject::AddObject(const std::string &sender, vistle::Object::const_ptr obj, const std::string &dest)
@@ -1468,18 +1539,18 @@ bool SetParameter::apply(std::shared_ptr<vistle::Parameter> param) const
             pfloat->setMaximum(v_scalar);
     } else if (auto pvec = std::dynamic_pointer_cast<VectorParameter>(param)) {
         if (rt == Parameter::Value)
-            pvec->setValue(ParamVector(dim, &v_vector[0]), initialize, delayed);
+            pvec->setValue(ParamVector(dim, v_vector.data()), initialize, delayed);
         if (rt == Parameter::Minimum)
-            pvec->setMinimum(ParamVector(dim, &v_vector[0]));
+            pvec->setMinimum(ParamVector(dim, v_vector.data()));
         if (rt == Parameter::Maximum)
-            pvec->setMaximum(ParamVector(dim, &v_vector[0]));
+            pvec->setMaximum(ParamVector(dim, v_vector.data()));
     } else if (auto pivec = std::dynamic_pointer_cast<IntVectorParameter>(param)) {
         if (rt == Parameter::Value)
-            pivec->setValue(IntParamVector(dim, &v_ivector[0]), initialize);
+            pivec->setValue(IntParamVector(dim, v_ivector.data()), initialize);
         if (rt == Parameter::Minimum)
-            pivec->setMinimum(IntParamVector(dim, &v_ivector[0]));
+            pivec->setMinimum(IntParamVector(dim, v_ivector.data()));
         if (rt == Parameter::Maximum)
-            pivec->setMaximum(IntParamVector(dim, &v_ivector[0]));
+            pivec->setMaximum(IntParamVector(dim, v_ivector.data()));
     } else if (auto pstring = std::dynamic_pointer_cast<StringParameter>(param)) {
         if (rt == Parameter::Value)
             pstring->setValue(v_string.data(), initialize, delayed);
@@ -1522,6 +1593,32 @@ bool SetParameterChoices::apply(std::shared_ptr<vistle::Parameter> param,
 
     param->setChoices(payload.choices);
     return true;
+}
+
+ConfigureParameter::ConfigureParameter(const Parameter &param, Parameter::ConfigurationType type, int value)
+: m_type(type), m_value(value), m_module(param.module())
+{
+    COPY_STRING(name, param.getName());
+}
+
+Parameter::ConfigurationType ConfigureParameter::configType() const
+{
+    return static_cast<Parameter::ConfigurationType>(m_type);
+}
+
+int ConfigureParameter::value() const
+{
+    return m_value;
+}
+
+const char *ConfigureParameter::getName() const
+{
+    return name.data();
+}
+
+int ConfigureParameter::getModule() const
+{
+    return m_module;
 }
 
 Barrier::Barrier(const std::string &i)
@@ -2171,7 +2268,8 @@ std::ostream &operator<<(std::ostream &s, const Message &m)
     case ITEMINFO: {
         auto &mm = static_cast<const ItemInfo &>(m);
         s << ", type: " << mm.infoType();
-        s << ", port: " << mm.port();
+        if (mm.port() && *mm.port())
+            s << ", port: " << mm.port();
         if (mm.infoType() == ItemInfo::PortEnableState) {
             s << ", state: " << ItemInfo::toString(mm.portEnableState());
         }
@@ -2230,6 +2328,17 @@ std::ostream &operator<<(std::ostream &s, const Message &m)
         s << ", module: " << mm.module() << ", name: " << mm.name();
         break;
     }
+    case COLORMAP: {
+        auto &mm = static_cast<const Colormap &>(m);
+        s << ", species: " << mm.species() << ", source: " << mm.source() << ", range: [" << mm.min() << "," << mm.max()
+          << "]";
+        break;
+    }
+    case REMOVECOLORMAP: {
+        auto &mm = static_cast<const RemoveColormap &>(m);
+        s << ", species: " << mm.species() << ", source: " << mm.source();
+        break;
+    }
     default:
         break;
     }
@@ -2240,6 +2349,11 @@ std::ostream &operator<<(std::ostream &s, const Message &m)
 SetParameterChoices::Payload::Payload() = default;
 
 SetParameterChoices::Payload::Payload(const std::vector<std::string> &choices): choices(choices)
+{}
+
+Execute::Payload::Payload() = default;
+
+Execute::Payload::Payload(const std::vector<std::string> &parameters): parameters(parameters)
 {}
 
 Cover::Cover(int subType)

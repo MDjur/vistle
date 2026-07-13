@@ -26,9 +26,6 @@ GenIsoDat::GenIsoDat(const std::string &name, int moduleID, mpi::communicator co
     m_caseNumParam = addIntParameter("case_num", "case number (-1: all)", -1);
 }
 
-GenIsoDat::~GenIsoDat()
-{}
-
 bool GenIsoDat::prepare()
 {
     std::cerr << "cell type: " << m_cellTypeParam->getValue() << std::endl;
@@ -429,14 +426,14 @@ bool GenIsoDat::prepare()
 
     //std::cerr << "pre-add data refcount: " << data->refcount() << std::endl;
     data->setGrid(grid);
-    data->addAttribute(attribute::Species, "iso");
+    data->describe("iso", id());
     updateMeta(data);
     addObject("data_out", data);
     //std::cerr << "post-add data refcount: " << data->refcount() << std::endl;
 
     mapdata->setGrid(grid);
     updateMeta(mapdata);
-    mapdata->addAttribute(attribute::Species, "mapped");
+    mapdata->describe("mapped", id());
     addObject("mapdata_out", mapdata);
 
     return true;

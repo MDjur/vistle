@@ -1,4 +1,5 @@
 #include <vistle/core/message.h>
+#include <vistle/core/message/colormap.h>
 #include <vistle/core/messagequeue.h>
 #include <vistle/core/statetracker.h>
 #include <vistle/core/object.h>
@@ -28,6 +29,7 @@ Renderer::Renderer(const std::string &name, const int moduleID, mpi::communicato
     setReducePolicy(message::ReducePolicy::Never); // because of COMBINE port
     m_dataIn = createInputPort("data_in", "input data", Port::COMBINE);
 
+    setCurrentParameterGroup("Renderer");
     m_renderMode = addIntParameter("render_mode", "Render on which nodes?", LocalOnly, Parameter::Choice);
     V_ENUM_SET_CHOICES(m_renderMode, RenderMode);
 
@@ -37,38 +39,23 @@ Renderer::Renderer(const std::string &name, const int moduleID, mpi::communicato
 
     //std::cerr << "Renderer starting: rank=" << rank << std::endl;
     m_useGeometryCaches =
-        addIntParameter("_use_geometry_cache", "whether to try to cache geometry for re-use in subseqeuent timesteps",
+        addIntParameter("_use_geometry_cache", "whether to try to cache geometry for re-use in subsequent timesteps",
                         true, Parameter::Boolean);
+    setCurrentParameterGroup("");
 }
-
-Renderer::~Renderer() = default;
 
 // all of those messages have to arrive in the same order an all ranks, but other messages may be interspersed
 bool Renderer::needsSync(const message::Message &m) const
 {
     using namespace vistle::message;
 
-    if (Module::needsSync(m)) {
-        return true;
-    }
-
     switch (m.type()) {
-    case CANCELEXECUTE:
-    case QUIT:
-    case KILL:
-    case BARRIER:
-    case CONNECT:
-    case DISCONNECT:
-    case ADDPARAMETER:
-    case SETPARAMETER:
-    case SETPARAMETERCHOICES:
-    case REMOVEPARAMETER:
-    case REPLAYFINISHED:
-    case COVER:
         return true;
     default:
-        return false;
+        break;
     }
+
+    return Module::needsSync(m);
 }
 
 std::array<Object::const_ptr, 3> splitObject(Object::const_ptr container)
@@ -81,7 +68,7 @@ std::array<Object::const_ptr, 3> splitObject(Object::const_ptr container)
     if (auto ph = vistle::PlaceHolder::as(container)) {
         grid = ph->geometry();
         normals = ph->normals();
-        data = ph->texture();
+        data = ph->mapped();
     } else {
         auto split = vistle::splitContainerObject(container);
         grid = split.geometry;
@@ -108,6 +95,18 @@ bool Renderer::handleMessage(const message::Message *message, const MessagePaylo
         return handleAddObject(*add);
         break;
     }
+    case vistle::message::COLORMAP: {
+        const auto &m = static_cast<const message::Colormap *>(message);
+        auto plbuf = vistle::buffer(payload->data(), payload->data() + payload->size());
+        auto pl = message::getPayload<message::Colormap::Payload>(plbuf);
+        addColorMap(*m, pl.rgba);
+        break;
+    }
+    case vistle::message::REMOVECOLORMAP: {
+        const auto &m = static_cast<const message::RemoveColormap *>(message);
+        removeColorMap(m->species());
+        break;
+    }
     default: {
         break;
     }
@@ -116,12 +115,12 @@ bool Renderer::handleMessage(const message::Message *message, const MessagePaylo
     return Module::handleMessage(message, payload);
 }
 
-bool Renderer::addColorMap(const std::string &species, Object::const_ptr cmap)
+bool Renderer::addColorMap(const vistle::message::Colormap &cm, std::vector<vistle::RGBA> &rgba)
 {
     return true;
 }
 
-bool Renderer::removeColorMap(const std::string &species)
+bool Renderer::removeColorMap(const std::string &species, int sourceModule)
 {
     return true;
 }
@@ -154,15 +153,15 @@ bool Renderer::handleAddObject(const message::AddObject &add)
         if (rm != AllRanks && pol == ObjectReceivePolicy::Distribute) {
             std::string phName;
             if (add.rank() == rank()) {
-                auto geo_norm_tex = splitObject(obj);
-                auto &grid = geo_norm_tex[0];
-                auto &normals = geo_norm_tex[1];
-                auto &tex = geo_norm_tex[2];
+                auto geo_norm_map = splitObject(obj);
+                auto &grid = geo_norm_map[0];
+                auto &normals = geo_norm_map[1];
+                auto &map = geo_norm_map[2];
 
                 auto ph = std::make_shared<PlaceHolder>(obj);
                 ph->setGeometry(grid);
                 ph->setNormals(normals);
-                ph->setTexture(tex);
+                ph->setMapped(map);
                 placeholder = ph;
                 phName = ph->getName();
             }
@@ -273,6 +272,8 @@ bool Renderer::dispatch(bool block, bool *messageReceived, unsigned int minPrio)
         ++numSync;
     } while (maxNumMessages > 0 && numSync < m_numObjectsPerFrame);
 
+    ParameterManager::applyDelayedChanges(); // normally done in Execute, but Renderer does not get executed
+
     double start = 0.;
     if (m_benchmark) {
         comm().barrier();
@@ -342,27 +343,10 @@ bool Renderer::addInputObject(int sender, const std::string &senderPort, const s
             return true;
     }
 
-    auto geo_norm_tex = splitObject(object);
-
-    if (!geo_norm_tex[0]) {
-        std::string species = object->getAttribute(attribute::Species);
-        if (auto tex = vistle::Texture1D::as(object)) {
-            auto &cmap = m_colormaps[species];
-            cmap.texture = tex;
-            cmap.sender = sender;
-            cmap.senderPort = senderPort;
-            std::cerr << "added colormap " << species << " without object, width=" << tex->getWidth()
-                      << ", range=" << tex->getMin() << " to " << tex->getMax() << std::endl;
-            return addColorMap(species, tex);
-        }
-        if (auto ph = vistle::PlaceHolder::as(object)) {
-            if (ph->texture()->originalType() == vistle::Texture1D::type())
-                return addColorMap(species, ph->texture());
-        }
-    }
+    auto geo_norm_map = splitObject(object);
 
     std::shared_ptr<RenderObject> ro =
-        addObjectWrapper(sender, senderPort, object, geo_norm_tex[0], geo_norm_tex[1], geo_norm_tex[2]);
+        addObjectWrapper(sender, senderPort, object, geo_norm_map[0], geo_norm_map[1], geo_norm_map[2]);
     if (ro) {
         assert(ro->timestep >= -1);
         if (m_objectList.size() <= size_t(ro->timestep + 1))
@@ -370,7 +354,7 @@ bool Renderer::addInputObject(int sender, const std::string &senderPort, const s
         m_objectList[ro->timestep + 1].push_back(ro);
     }
 
-#if 1
+#if 0
     std::string variant;
     std::string noobject;
     if (ro) {
@@ -389,9 +373,9 @@ bool Renderer::addInputObject(int sender, const std::string &senderPort, const s
 
 std::shared_ptr<RenderObject> Renderer::addObjectWrapper(int senderId, const std::string &senderPort,
                                                          Object::const_ptr container, Object::const_ptr geom,
-                                                         Object::const_ptr normal, Object::const_ptr texture)
+                                                         Object::const_ptr normal, Object::const_ptr mapped)
 {
-    auto ro = addObject(senderId, senderPort, container, geom, normal, texture);
+    auto ro = addObject(senderId, senderPort, container, geom, normal, mapped);
     if (ro && !ro->variant.empty()) {
         auto it = m_variants.find(ro->variant);
         if (it == m_variants.end()) {
@@ -428,7 +412,7 @@ void Renderer::connectionRemoved(const Port *from, const Port *to)
     while (it != m_colormaps.end()) {
         auto &cmap = it->second;
         if (cmap.sender == from->getModuleID() && cmap.senderPort == from->getName()) {
-            removeColorMap(it->first);
+            removeColorMap(it->first.species, it->first.sourceModule);
             it = m_colormaps.erase(it);
         } else {
             ++it;
@@ -480,7 +464,7 @@ void Renderer::removeAllObjects()
     m_objectList.clear();
 
     for (auto &cmap: m_colormaps) {
-        removeColorMap(cmap.first);
+        removeColorMap(cmap.first.species, cmap.first.sourceModule);
     }
     m_colormaps.clear();
 }

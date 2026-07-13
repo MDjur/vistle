@@ -64,6 +64,7 @@ signals:
     void saveDataFlowOnGui();
     void saveDataFlowOnHub();
     void executeDataFlow();
+    void updateDataFlow();
     void connectVistle();
     void showSessionUrl();
     void copySessionUrl();
@@ -77,8 +78,6 @@ signals:
     void zoomAll();
     void aboutQt();
     void aboutVistle();
-    void aboutLicense();
-    void aboutIcons();
     void snapToGridChanged(bool snap);
 
 protected:

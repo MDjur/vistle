@@ -34,19 +34,22 @@ namespace message {
 //! indicate the kind of a communication partner
 class V_COREEXPORT Identify: public MessageBase<Identify, IDENTIFY> {
 public:
-    DEFINE_ENUM_WITH_STRING_CONVERSIONS(Identity,
-                                        (UNKNOWN)(REQUEST) //< request receiver to send its identity
-                                        (UI) //< user interface
-                                        (MANAGER) //< cluster manager
-                                        (HUB) //< master hub
-                                        (SLAVEHUB) //< slave hub
-                                        (LOCALBULKDATA) //< bulk data transfer to local MPI ranks
-                                        (REMOTEBULKDATA) //< bulk data transfer to remote hubs
-                                        (RENDERSERVER) //< remote render server
-                                        (RENDERCLIENT) //< remote render client
-                                        (VRB) //< COVISE/OpenCOVER request broker for collaborative VR
-                                        (TUNNEL) //< initiate rendezvous tunnel connection
-                                        (SCRIPT) //< sent from a Python script
+    DEFINE_ENUM_WITH_STRING_CONVERSIONS(
+        Identity,
+        (UNKNOWN) //< unspecified
+        (REQUEST) //< request receiver to send its identity
+        (UI) //< user interface
+        (MANAGER) //< cluster manager
+        (HUB) //< master hub
+        (SLAVEHUB) //< slave hub
+        (LOCALBULKDATA) //< bulk data transfer to local MPI ranks
+        (REMOTEBULKDATA) //< bulk data transfer to remote hubs
+        (DIRECTBULKDATA) //< bulk data transfer directly between remove data manager ranks
+        (RENDERSERVER) //< remote render server
+        (RENDERCLIENT) //< remote render client
+        (VRB) //< COVISE/OpenCOVER request broker for collaborative VR
+        (TUNNEL) //< initiate rendezvous tunnel connection
+        (SCRIPT) //< sent from a Python script
     )
     DEFINE_ENUM_WITH_STRING_CONVERSIONS(TunnelRole, (Client)(Server))
 
@@ -95,6 +98,29 @@ class V_COREEXPORT AddHub: public MessageBase<AddHub, ADDHUB> {
     DEFINE_ENUM_WITH_STRING_CONVERSIONS(AddressType, (Hostname)(IPv4)(IPv6)(Unspecified))
 
 public:
+    struct V_COREEXPORT Payload {
+        Payload();
+        Payload(const std::vector<std::string> &hubAddresses,
+                const std::vector<std::vector<std::string>> &rankAddresses);
+        Payload(const std::vector<std::vector<std::string>> &rankAddresses);
+        Payload(const std::map<int, std::vector<boost::asio::ip::address>> &rankAddresses);
+
+        std::vector<std::string> hubAddresses;
+        std::vector<std::string> rankNames;
+        std::vector<std::vector<std::string>> rankAddresses;
+        std::vector<uint16_t> rankDataPorts;
+
+        ARCHIVE_ACCESS
+        template<class Archive>
+        void serialize(Archive &ar)
+        {
+            ar &hubAddresses;
+            ar &rankNames;
+            ar &rankAddresses;
+            ar &rankDataPorts;
+        }
+    };
+
     AddHub(int id, const std::string &name);
     int id() const;
     const char *name() const;
@@ -103,6 +129,7 @@ public:
     int numRanks() const;
     unsigned short port() const;
     unsigned short dataPort() const;
+    unsigned short dataManagerPort() const;
     AddressType addressType() const;
     bool hasAddress() const;
     std::string host() const;
@@ -113,6 +140,7 @@ public:
     void setNumRanks(int size);
     void setPort(unsigned short port);
     void setDataPort(unsigned short port);
+    void setDataManagerPort(unsigned short port);
     void setAddress(boost::asio::ip::address addr);
     void setAddress(boost::asio::ip::address_v6 addr);
     void setAddress(boost::asio::ip::address_v4 addr);
@@ -144,6 +172,7 @@ private:
     int m_numRanks;
     unsigned short m_port;
     unsigned short m_dataPort;
+    unsigned short m_dataManagerPort;
     AddressType m_addrType;
     address_t m_address;
     bool m_hasUserInterface;
@@ -355,6 +384,9 @@ public:
     void setModule(int);
     int getModule() const;
 
+    void setOnlyWithChangedParameters(bool only);
+    bool onlyWithChangedParameters() const;
+
     bool allRanks() const;
     void setAllRanks(bool allRanks);
 
@@ -364,9 +396,24 @@ public:
     double animationRealTime() const;
     double animationStepDuration() const;
 
+    struct V_COREEXPORT Payload {
+        Payload();
+        Payload(const std::vector<std::string> &parameters);
+
+        std::vector<std::string> parameters;
+
+        ARCHIVE_ACCESS
+        template<class Archive>
+        void serialize(Archive &ar)
+        {
+            ar &parameters;
+        }
+    };
+
 private:
     bool m_allRanks; //!< whether execute should be broadcasted across all MPI ranks
     int module; //!< destination module, -1: all sources
+    bool m_onlyWithChangedParameters; //!< whether to execute only if parameters have changed
     What m_what; //!< reason why this message was generated
     double m_realtime; //!< realtime/timestep currently displayed
     double m_animationStepDuration; //!< duration of a single timestep
@@ -426,6 +473,16 @@ public:
 
 private:
     port_name_t m_name;
+};
+//! notification that a module has destroyed an input/output port
+class V_COREEXPORT ChangePortFlags: public MessageBase<ChangePortFlags, CHANGEPORTFLAGS> {
+public:
+    explicit ChangePortFlags(const Port &port, int flags);
+    Port getPort() const;
+
+private:
+    port_name_t m_name;
+    int m_flags;
 };
 
 class AddObjectCompleted;
@@ -612,8 +669,8 @@ private:
     union {
         Integer v_int;
         Float v_scalar;
-        Float v_vector[MaxDimension];
-        Integer v_ivector[MaxDimension];
+        std::array<Float, MaxDimension> v_vector;
+        std::array<Integer, MaxDimension> v_ivector;
         param_value_t v_string;
     };
     param_name_t name; //!< parameter name
@@ -629,7 +686,7 @@ private:
 //! set list of choice descriptions for a choice parameter
 class V_COREEXPORT SetParameterChoices: public MessageBase<SetParameterChoices, SETPARAMETERCHOICES> {
 public:
-    struct Payload {
+    struct V_COREEXPORT Payload {
         Payload();
         Payload(const std::vector<std::string> &choices);
 
@@ -652,6 +709,21 @@ public:
 
 private:
     int numChoices;
+    param_name_t name;
+};
+
+class V_COREEXPORT ConfigureParameter: public MessageBase<ConfigureParameter, CONFIGUREPARAMETER> {
+public:
+    ConfigureParameter(const Parameter &param, Parameter::ConfigurationType type, int value);
+    Parameter::ConfigurationType configType() const;
+    int value() const;
+    const char *getName() const;
+    int getModule() const;
+
+private:
+    int m_type;
+    int m_value;
+    int m_module;
     param_name_t name;
 };
 
@@ -773,7 +845,7 @@ public:
     DEFINE_ENUM_WITH_STRING_CONVERSIONS(Importance, (Bulk)(Low)(Medium)(High))
     DEFINE_ENUM_WITH_STRING_CONVERSIONS(Type, (Text)(LoadedFile)(SessionUrl))
 
-    struct Payload {
+    struct V_COREEXPORT Payload {
         Payload();
         Payload(const std::string &status);
 
@@ -840,7 +912,7 @@ public:
     DEFINE_ENUM_WITH_STRING_CONVERSIONS(
         Reduce,
         (Never) //< module's prepare()/reduce() methods will never be called - only for modules with COMBINE port (renderers)
-        (Locally) //< module's prepare()/reduce() methods will be called once unsynchronized on each rank
+        (Locally) //< module's prepare()/reduce() methods will be called once asynchronously on each rank
         (PerTimestep) //< module's reduce() method will be called on all ranks together once per timestep
         (PerTimestepOrdered) //< module's reduce() method will be called on all ranks together once per timestep in ascending order
         (PerTimestepZeroFirst) //< module's reduce() method will be called on all ranks together once per timestep in arbitrary order, but zero first
@@ -1078,19 +1150,18 @@ private:
     int m_subType;
 };
 
-template<class Payload>
-extern V_COREEXPORT buffer addPayload(Message &message, const Payload &payload);
-template<class Payload>
-extern V_COREEXPORT Payload getPayload(const buffer &data);
-
 extern template V_COREEXPORT buffer addPayload<std::string>(Message &message, const std::string &payload);
 extern template V_COREEXPORT buffer addPayload<SendText::Payload>(Message &message, const SendText::Payload &payload);
 extern template V_COREEXPORT buffer
 addPayload<SetParameterChoices::Payload>(Message &message, const SetParameterChoices::Payload &payload);
+extern template V_COREEXPORT buffer addPayload<AddHub::Payload>(Message &message, const AddHub::Payload &payload);
+extern template V_COREEXPORT buffer addPayload<Execute::Payload>(Message &message, const Execute::Payload &payload);
 
 extern template V_COREEXPORT std::string getPayload(const buffer &data);
 extern template V_COREEXPORT SendText::Payload getPayload(const buffer &data);
 extern template V_COREEXPORT SetParameterChoices::Payload getPayload(const buffer &data);
+extern template V_COREEXPORT AddHub::Payload getPayload(const buffer &data);
+extern template V_COREEXPORT Execute::Payload getPayload(const buffer &data);
 
 V_COREEXPORT std::ostream &operator<<(std::ostream &s, const Message &msg);
 

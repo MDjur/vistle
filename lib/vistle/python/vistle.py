@@ -1,5 +1,6 @@
 import _vistle
 import re
+import os
 
 coGRMsgLoaded = False
 
@@ -309,7 +310,7 @@ def save(filename = None):
 
    _vistle.setLoadedFile(filename)
 
-   f = open(filename, 'w')
+   f = open(filename+".new", 'w')
    mods = _vistle.getRunning()
 
    save2(f, mods)
@@ -317,6 +318,7 @@ def save(filename = None):
    #f.write("checkMessageQueue()\n")
 
    f.close()
+   os.replace(filename+".new", filename)
    print("Workflow saved to "+filename)
 
 def reset():
@@ -363,8 +365,8 @@ def snapshotGui(file, quitAfter = False):
    _vistle.snapshotGui(file, quitAfter)
 
 class PythonStateObserver(_vistle.StateObserver):
-    def __init__(self):
-        super(PythonStateObserver, self).__init__()
+    def __init__(self, verbose = False):
+        super(PythonStateObserver, self).__init__(verbose)
     def moduleAvailable(self, hub, name, path):
         super(PythonStateObserver, self).moduleAvailable(hub, name, path)
     def newModule(self, moduleId, spawnUuid, moduleName):
@@ -393,6 +395,8 @@ class PythonStateObserver(_vistle.StateObserver):
         super(PythonStateObserver, self).info(text, textType, senderId, senderRank, refType, refUuid)
     def status(self, moduleId, text, prio):
         super(PythonStateObserver, self).status(moduleId, text, prio)
+    def itemInfo(self, text, type, senderId, port):
+        super(PythonStateObserver, self).itemInfo(text, type, senderId, port)
     def updateStatus(self, moduleId, text, prio):
         super(PythonStateObserver, self).updateStatus(moduleId, text, prio)
     def setName(self, moduleId, name):
@@ -457,6 +461,7 @@ getInputPorts = _vistle.getInputPorts
 getOutputPorts = _vistle.getOutputPorts
 getConnections = _vistle.getConnections
 getParameters = _vistle.getParameters
+getParameterGroup = _vistle.getParameterGroup
 getParameterType = _vistle.getParameterType
 getParameterPresentation = _vistle.getParameterPresentation
 getParameterTooltip = _vistle.getParameterTooltip
@@ -473,6 +478,7 @@ Message = _vistle.Message
 StateObserver = _vistle.StateObserver
 Text = _vistle.Text
 Status = _vistle.Status
+Item = _vistle.Item
 
 moduleCompoundAlloc = _vistle.moduleCompoundAlloc
 moduleCompoundAddModule = _vistle.moduleCompoundAddModule

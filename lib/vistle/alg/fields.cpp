@@ -68,7 +68,7 @@ typename Vec<T, Dim>::ptr remapDataTempl(typename Vec<T, Dim>::const_ptr &in, co
     const T *data_in[Dim];
     T *data_out[Dim];
     for (int d = 0; d < Dim; ++d) {
-        data_in[d] = &in->x(d)[0];
+        data_in[d] = in->x(d).data();
         data_out[d] = out->x(d).data();
     }
 
@@ -129,6 +129,12 @@ public:
             if (auto in1 = Vec<T, 1>::as(in)) {
                 found = true;
                 out = remapDataTempl<T, 1, Mapping>(in1, mapping, inverse);
+            }
+            break;
+        case 2:
+            if (auto in2 = Vec<T, 2>::as(in)) {
+                found = true;
+                out = remapDataTempl<T, 2, Mapping>(in2, mapping, inverse);
             }
             break;
         case 3:

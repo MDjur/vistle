@@ -47,7 +47,8 @@ struct Internals {
 
     std::unique_ptr<message::InSituShmMessage> messageHandler;
     // options that can be set in the module
-    std::vector<message::IntParam> moduleParams{{"frequency", 1}, {"keep_timesteps", false}};
+    std::vector<message::IntParam> moduleParams{
+        {"frequency", 1}, {"keep_timesteps", false}, {"most_important_iteration", -1}};
 };
 } // namespace detail
 } // namespace insitu
@@ -165,7 +166,8 @@ bool Adapter::waitedForModuleCommands()
 
 bool Adapter::haveToProcessTimestep(size_t timestep)
 {
-    return (timestep % message::getIntParamValue(m_internals->moduleParams, "frequency")) == 0;
+    return timestep == message::getIntParamValue(m_internals->moduleParams, "most_important_iteration") ||
+           (timestep % message::getIntParamValue(m_internals->moduleParams, "frequency")) == 0;
 }
 
 void Adapter::processData()
@@ -313,6 +315,12 @@ bool Adapter::recvAndHandeMessage(bool blocking)
     return true;
 }
 
+int Adapter::moduleId() const
+{
+    assert(m_internals->moduleInfo.isInitialized());
+    return m_internals->moduleInfo.id();
+}
+
 bool Adapter::initModule(const Message &msg)
 {
     if (m_connected) {
@@ -358,7 +366,7 @@ bool Adapter::initializeVistleEnv()
 #ifndef MODULE_THREAD
         static bool typesRegistered = false;
         if (!typesRegistered) {
-            vistle::registerTypes(); //must not be called more than once per process
+            vistle::initializeTypes(); //must not be called more than once per process
             typesRegistered = true;
         }
 #endif

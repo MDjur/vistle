@@ -169,7 +169,6 @@ void DataFlowNetwork::addModule(int moduleId, const boost::uuids::uuid &spawnUui
     bool move = true;
     Module *mod = findModule(spawnUuid);
     if (mod) {
-        mod->sendPosition();
         move = false;
     } else {
         mod = findModule(moduleId);
@@ -184,8 +183,16 @@ void DataFlowNetwork::addModule(int moduleId, const boost::uuids::uuid &spawnUui
     if (move) {
         auto pos = getModulePosition(moduleId);
         moveModule(moduleId, pos.x(), pos.y());
+    } else {
+        mod->sendPosition();
+        mod->updateLayer();
     }
     mod->setDisplayName(QString::fromStdString(m_state.getModuleDisplayName(moduleId)));
+
+    auto l = getModuleLayer(moduleId);
+    if (l != DataFlowNetwork::InvalidLayer) {
+        mod->setLayer(l);
+    }
 }
 
 void DataFlowNetwork::deleteModule(int moduleId)
@@ -242,11 +249,11 @@ QPointF DataFlowNetwork::getModulePosition(int id)
 
 int DataFlowNetwork::getModuleLayer(int id)
 {
-    auto p =
-        DataFlowNetwork::getParameter<vistle::ParamVector>(vistle::message::Id::Vistle, QString("layer[%1]").arg(id));
-    if (!p)
-        return 0;
-    return p->getValue();
+    if (auto p =
+            DataFlowNetwork::getParameter<vistle::Integer>(vistle::message::Id::Vistle, QString("layer[%1]").arg(id))) {
+        return p->getValue();
+    }
+    return DataFlowNetwork::InvalidLayer;
 }
 
 void DataFlowNetwork::newPort(int moduleId, QString portName)
@@ -367,6 +374,14 @@ void DataFlowNetwork::itemInfoChanged(QString text, int type, int id, QString po
                 gp->setInfo(text, type);
             }
         }
+    }
+}
+
+void DataFlowNetwork::colormapChanged(int id, int source, QString species, Range range,
+                                      const std::vector<vistle::RGBA> *rgba)
+{
+    if (Module *m = findModule(id)) {
+        m->setColormap(source, species, range, rgba);
     }
 }
 

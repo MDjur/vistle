@@ -19,7 +19,6 @@
 #include <vistle/core/unstr.h>
 #include <vistle/core/points.h>
 #include <vistle/core/normals.h>
-#include <vistle/core/texture1d.h>
 #include <vistle/core/triangles.h>
 #include <vistle/core/quads.h>
 #include <vistle/core/polygons.h>
@@ -74,11 +73,6 @@ PrintMetaData::PrintMetaData(const std::string &name, int moduleID, mpi::communi
     m_isRootNode = rank() == M_ROOT_NODE;
     util_printMPIInfo("ctor:");
 }
-
-// DESTRUCTOR
-//-------------------------------------------------------------------------
-PrintMetaData::~PrintMetaData()
-{}
 
 bool PrintMetaData::changeParameter(const Parameter *p)
 {

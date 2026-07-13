@@ -19,6 +19,8 @@
 #include <iostream>
 #include <boost/algorithm/string.hpp>
 
+static const int DefaultTimeSet = 1;
+
 //
 // Constructor
 //
@@ -39,6 +41,7 @@ CaseFile::CaseFile(const CaseFile &cf)
 , geoTsIdx_(cf.geoTsIdx_)
 , binType_(cf.binType_)
 , connectivityFileIndex_(cf.connectivityFileIndex_)
+, usedTimeSets_(cf.usedTimeSets_)
 {}
 
 void CaseFile::setGeoFileNm(const std::string &fn)
@@ -96,6 +99,7 @@ void CaseFile::addDataItem(const DataItem &it)
 {
     dataIts_[it.getDesc()] = it;
     fieldMap_[it.getDesc()] = it.getTimeSet();
+    usedTimeSets_.insert(it.getTimeSet());
     std::cerr << "CaseFile::addDataItem: " << it.getDesc() << ", time set: " << it.getTimeSet() << std::endl;
 }
 
@@ -107,7 +111,7 @@ const DataItem *CaseFile::getDataItem(const std::string &field) const
     return &it->second;
 }
 
-std::string CaseFile::printEnVersion()
+std::string CaseFile::printEnVersion() const
 {
     std::string out;
     switch (version_) {
@@ -152,7 +156,7 @@ std::string CaseFile::getDir() const
     return dir_;
 }
 
-std::string CaseFile::getProjectName()
+std::string CaseFile::getProjectName() const
 {
     return projectNm_;
 }
@@ -160,6 +164,7 @@ std::string CaseFile::getProjectName()
 void CaseFile::setGeoTsIdx(const int &idx)
 {
     geoTsIdx_ = idx;
+    usedTimeSets_.insert(idx);
 }
 
 int CaseFile::getGeoTsIdx() const
@@ -169,22 +174,21 @@ int CaseFile::getGeoTsIdx() const
 
 void CaseFile::addTimeSet(TimeSet *ts)
 {
-    timeSets_.push_back(ts);
     int idx = ts->getIdx();
     if (idx < 0) {
         std::cerr << "CaseFile::addTimeSet: invalid time set index " << idx << std::endl;
-        idx = 0;
         return;
     }
-    if (idx >= 0 && idx >= timeSets_.size()) {
-        timeSets_.resize(idx + 1);
-    }
+    lastTimeSet_ = ts;
     timeSets_[idx] = ts;
 }
 
-const TimeSet *CaseFile::getTimeSet(int idx) const
+TimeSet *CaseFile::getTimeSet(int idx) const
 {
-    return timeSets_[idx];
+    auto it = timeSets_.find(idx);
+    if (it == timeSets_.end())
+        return nullptr;
+    return it->second;
 }
 
 const TimeSet *CaseFile::getTimeSet(const std::string &field) const
@@ -195,45 +199,30 @@ const TimeSet *CaseFile::getTimeSet(const std::string &field) const
                   << std::endl;
         return nullptr;
     }
-    std::cerr << "CaseFile::getTimeSet: field " << field << ": mapping to idx " << it->second << std::endl;
-    if (it->second < 0) {
-        return nullptr;
+    auto ts = it->second;
+    std::cerr << "CaseFile::getTimeSet: field " << field << ": mapping to idx " << ts << std::endl;
+    if (ts < 0) {
+        ts = DefaultTimeSet;
     }
-    if (it->second >= timeSets_.size()) {
-        return nullptr;
-    }
-    return timeSets_[it->second];
+    return getTimeSet(ts);
 }
 
 const TimeSet *CaseFile::getGeoTimeSet() const
 {
-    if (geoTsIdx_ < 0)
-        return nullptr;
-    if (geoTsIdx_ >= timeSets_.size())
-        return nullptr;
-    return timeSets_[geoTsIdx_];
+    auto ts = geoTsIdx_;
+    if (ts < 0)
+        ts = DefaultTimeSet;
+    return getTimeSet(ts);
 }
 
 const TimeSet *CaseFile::getLastTimeSet() const
 {
-    return timeSets_.back();
+    return lastTimeSet_;
 }
 
 TimeSet *CaseFile::getLastTimeSet()
 {
-    return timeSets_.back();
-}
-
-std::vector<float> CaseFile::getAllRealTimes() const
-{
-    std::set<float> times;
-    for (auto ts = timeSets_.begin(); ts != timeSets_.end(); ts++) {
-        std::vector<float> rts = (*ts)->getRealTimes();
-        times.insert(rts.begin(), rts.end());
-    }
-    std::vector<float> ret;
-    std::copy(times.begin(), times.end(), std::back_inserter(ret));
-    return ret;
+    return lastTimeSet_;
 }
 
 std::vector<std::string> CaseFile::makeFileNames(const std::string &baseName, const TimeSet *refts) const
@@ -248,37 +237,51 @@ std::vector<std::string> CaseFile::makeFileNames(const std::string &baseName, co
     }
 
     // we may have transient data
-    // this is the timeset index of the geometry file
-    // name of geometry file
-    std::vector<std::string> allGeoFiles;
-    auto times = refts->getRealTimes();
-    std::vector<std::string> ff = refts->getFileNames(baseName);
-    auto tit = times.begin();
-    auto fit = ff.begin();
-    assert(ff.size() == times.size());
-    assert(!times.empty());
-    std::string file = *fit;
-    for (auto t: allTimes) {
-        allGeoFiles.push_back(file);
-        if (tit != times.end() && *tit <= t) {
-            file = *fit;
-            ++fit;
-            ++tit;
-        }
+    // this is the timeset index of the geometry file name of geometry file
+    ret = refts->getFileNames(baseName);
+    if (ret.size() == 1) {
+        return ret;
     }
-    return allGeoFiles;
+    auto times = refts->getRealTimes();
+    if (ret.size() == times.size()) {
+        return ret;
+    }
+
+    ret.clear();
+    return ret;
 }
 
-const TimeSets &CaseFile::getAllTimeSets() const
+TimeSets CaseFile::getAllTimeSets() const
 {
-    return timeSets_;
+    auto used = usedTimeSets_;
+    used.insert(DefaultTimeSet);
+    TimeSets ts;
+    for (int idx: used) {
+        auto t = getTimeSet(idx);
+        if (t)
+            ts.push_back(getTimeSet(idx));
+    }
+    return ts;
 }
+
+std::vector<float> CaseFile::getAllRealTimes() const
+{
+    std::set<float> times;
+    auto timesets = getAllTimeSets();
+    for (auto ts = timesets.begin(); ts != timesets.end(); ts++) {
+        std::vector<float> rts = (*ts)->getRealTimes();
+        times.insert(rts.begin(), rts.end());
+    }
+    std::vector<float> ret;
+    std::copy(times.begin(), times.end(), std::back_inserter(ret));
+    return ret;
+}
+
 
 //
 // Destructor
 //
-CaseFile::~CaseFile()
-{}
+CaseFile::~CaseFile() = default;
 
 /////////////////////////// class TimeSet //////////////////////////////
 
@@ -333,7 +336,7 @@ std::vector<std::string> TimeSet::getFileNames(const std::string &t) const
 
     char ch[64]; // that's more then enough
     for (auto it = fileNums_.begin(); it != fileNums_.end(); it++) {
-        sprintf(ch, "%0*d", width, *it);
+        snprintf(ch, sizeof(ch), "%0*d", width, *it);
         std::string fname(pre + std::string(ch) + post);
         ret.push_back(fname);
     }
@@ -360,6 +363,43 @@ std::vector<std::pair<float, std::string>> TimeSet::getTimesAndFileNames(const s
     return result;
 }
 
+std::string CaseFile::getFileForTime(float t, const std::string &field) const
+{
+    std::string file;
+
+    const TimeSet *ts = nullptr;
+    std::string basename;
+    if (field.empty()) {
+        // grid
+        basename = getGeoFileNm();
+        ts = getGeoTimeSet();
+    } else {
+        // data
+        auto di = getDataItem(field);
+        if (!di)
+            return file;
+        basename = di->getFileName();
+        ts = getTimeSet(di->getTimeSet());
+    }
+    if (!ts)
+        ts = getTimeSet(DefaultTimeSet);
+
+    auto files = makeFileNames(basename, ts);
+    if (files.size() == 1)
+        return files[0];
+    auto times = ts->getRealTimes();
+    if (files.size() != times.size())
+        return file;
+    for (size_t i = 0; i < times.size(); i++) {
+        file = files[i];
+        if (t > times[i])
+            break;
+    }
+
+    return file;
+}
+
+
 void CaseFile::setBinType(BinType bt)
 {
     binType_ = bt;
@@ -368,4 +408,40 @@ void CaseFile::setBinType(BinType bt)
 CaseFile::BinType CaseFile::getBinType() const
 {
     return binType_;
+}
+
+std::ostream &operator<<(std::ostream &os, const CaseFile &cf)
+{
+    os << "CaseFile: " << cf.printEnVersion() << ", geo file: " << cf.getGeoFileNm()
+       << ", mgeo file: " << cf.getMGeoFileNm() << ", #data items: " << cf.dataIts_.size()
+       << ", time sets: " << cf.timeSets_.size() << ", used time sets: " << cf.usedTimeSets_.size()
+       << ", connectivity file index: " << cf.connectivityFileIndex_ << std::endl;
+    for (auto &kv: cf.dataIts_) {
+        os << "  " << kv.second.getDesc() << ": type=" << kv.second.getType()
+           << ", per vertex=" << kv.second.perVertex() << ", time set=" << kv.second.getTimeSet() << std::endl;
+    }
+    auto allTimes = cf.getAllRealTimes();
+    os << ", All real times: ";
+    for (auto t: allTimes) {
+        os << t << " ";
+    }
+    auto timesets = cf.getAllTimeSets();
+    os << ", Time Sets: ";
+    for (const auto ts: timesets) {
+        os << "  " << *ts << std::endl;
+    }
+    return os;
+}
+
+std::ostream &operator<<(std::ostream &os, const TimeSet &cf)
+{
+    os << "TimeSet: idx=" << cf.getIdx() << ", num time steps=" << cf.getNumTs() << ", file numbers: ";
+    for (auto &fn: cf.fileNums_) {
+        os << fn << " ";
+    }
+    os << ", real times: ";
+    for (auto &rt: cf.rTimes_) {
+        os << rt << " ";
+    }
+    return os;
 }

@@ -1,3 +1,4 @@
+#define _USE_MATH_DEFINES
 #include "VistleGeometryGenerator.h"
 
 #include <cmath>
@@ -13,38 +14,33 @@
 #include <osg/TexEnv>
 #include <osg/Point>
 #include <osg/LineWidth>
+#include <osg/Version>
 #include "HeightMap.h"
 
 #include <vistle/util/math.h>
+#include <vistle/util/meta.h>
 #include <vistle/core/polygons.h>
 #include <vistle/core/points.h>
 #include <vistle/core/lines.h>
 #include <vistle/core/triangles.h>
 #include <vistle/core/quads.h>
-#include <vistle/core/texture1d.h>
 #include <vistle/core/placeholder.h>
 #include <vistle/core/normals.h>
 #include <vistle/core/layergrid.h>
 #include <vistle/core/celltypes.h>
 
-#ifdef COVER_PLUGIN
 #include <cover/RenderObject.h>
 #include <cover/VRSceneGraph.h>
 #include <cover/coVRShader.h>
 #include <cover/coVRPluginSupport.h>
 #include <PluginUtil/Tipsify.h>
 
-//#define BUILD_KDTREES // for faster osg intersection tests
-#endif
-
 using namespace vistle;
 typedef VistleGeometryGenerator::Options Options;
 
 namespace {
-#ifdef COVER_PLUGIN
 const Index TileSize = 256;
 const int RadiusAttrib = 11; // nvidia: gl_MultiTexCoord3
-#endif
 const int TfTexUnit = 0;
 const int DataAttrib = 10; // nvidia: gl_MultiTexCoord2
 } // namespace
@@ -52,12 +48,6 @@ const int DataAttrib = 10; // nvidia: gl_MultiTexCoord2
 std::mutex VistleGeometryGenerator::s_coverMutex;
 
 namespace {
-#ifdef BUILD_KDTREES
-std::mutex kdTreeMutex;
-std::vector<osg::ref_ptr<osg::KdTreeBuilder>> kdTreeBuilders;
-#endif
-
-#ifdef COVER_PLUGIN
 std::map<std::string, std::string> get_shader_parameters()
 {
     std::map<std::string, std::string> parammap;
@@ -66,7 +56,103 @@ std::map<std::string, std::string> get_shader_parameters()
     parammap["radiusAttrib"] = std::to_string(RadiusAttrib);
     return parammap;
 }
-#endif
+
+struct SphereGenerator {
+    static const int MinNumLat = 4;
+    static const int MinNumLong = 7;
+    static_assert(MinNumLat >= 3, "too few vertices");
+    static_assert(MinNumLong >= 3, "too few vertices");
+
+    Index NumLat = MinNumLat;
+    Index NumLong = MinNumLong;
+    Index TriPerSphere = MinNumLong * (MinNumLat - 2) * 2;
+    Index CoordPerSphere = MinNumLong * (MinNumLat - 2) + 2;
+
+    SphereGenerator(int quality)
+    : NumLat(MinNumLat + quality)
+    , NumLong(MinNumLong + 2 * quality)
+    , TriPerSphere(NumLong * (NumLat - 2) * 2)
+    , CoordPerSphere(NumLong * (NumLat - 2) + 2)
+    {}
+
+    void addSphere(Scalar cx, Scalar cy, Scalar cz, Scalar r, Index idx, unsigned int *ti, osg::Vec3Array *vertices,
+                   osg::Vec3Array *normals)
+    {
+        const float psi = M_PI / (NumLat - 1);
+        const float phi = M_PI * 2 / NumLong;
+
+        // create normals
+        {
+            Index ci = idx;
+            // south pole
+            normals->at(ci).set(0, 0, -1);
+            ++ci;
+
+            float Psi = -M_PI * 0.5 + psi;
+            for (Index j = 0; j < NumLat - 2; ++j) {
+                float Phi = j * 0.5f * phi;
+                for (Index k = 0; k < NumLong; ++k) {
+                    auto nx = sin(Phi) * cos(Psi);
+                    auto ny = cos(Phi) * cos(Psi);
+                    auto nz = sin(Psi);
+                    normals->at(ci).set(nx, ny, nz);
+                    ++ci;
+                    Phi += phi;
+                }
+                Psi += psi;
+            }
+            // north pole
+            normals->at(ci).set(0, 0, 1);
+            ++ci;
+            assert(ci == idx + CoordPerSphere);
+        }
+
+        // create coordinates from normals
+        for (Index ci = idx; ci < idx + CoordPerSphere; ++ci) {
+            vertices->at(ci) = normals->at(ci) * r + osg::Vec3(cx, cy, cz);
+        }
+
+        // create index list
+        {
+            Index ii = 0;
+            // indices for ring around south pole
+            Index ci = idx + 1;
+            for (Index k = 0; k < NumLong; ++k) {
+                ti[ii++] = ci + k;
+                ti[ii++] = ci + (k + 1) % NumLong;
+                ti[ii++] = idx;
+            }
+
+            ci = idx + 1;
+            for (Index j = 0; j < NumLat - 3; ++j) {
+                for (Index k = 0; k < NumLong; ++k) {
+                    ti[ii++] = ci + k;
+                    ti[ii++] = ci + k + NumLong;
+                    ti[ii++] = ci + (k + 1) % NumLong;
+                    ti[ii++] = ci + (k + 1) % NumLong;
+                    ti[ii++] = ci + k + NumLong;
+                    ti[ii++] = ci + NumLong + (k + 1) % NumLong;
+                }
+                ci += NumLong;
+            }
+            assert(ci == idx + 1 + NumLong * (NumLat - 3));
+            assert(ci + NumLong + 1 == idx + CoordPerSphere);
+
+            // indices for ring around north pole
+            for (Index k = 0; k < NumLong; ++k) {
+                ti[ii++] = ci + (k + 1) % NumLong;
+                ti[ii++] = ci + k;
+                ti[ii++] = idx + CoordPerSphere - 1;
+            }
+            assert(ii == 3 * TriPerSphere);
+
+            for (Index j = 0; j < 3 * TriPerSphere; ++j) {
+                assert(ti[j] >= idx);
+                assert(ti[j] < idx + CoordPerSphere);
+            }
+        }
+    }
+};
 
 } // namespace
 
@@ -75,10 +161,10 @@ struct PrimitiveAdapter {
     PrimitiveAdapter(typename Geo::const_ptr geo)
     : m_geo(geo)
     , m_numPrim(geo->getNumElements())
-    , m_x(&geo->x()[0])
-    , m_y(&geo->y()[0])
-    , m_z(&geo->z()[0])
-    , m_cl(m_geo->getNumCorners() > 0 ? &m_geo->cl()[0] : nullptr)
+    , m_x(geo->x().data())
+    , m_y(geo->y().data())
+    , m_z(geo->z().data())
+    , m_cl(m_geo->getNumCorners() > 0 ? m_geo->cl().data() : nullptr)
     {}
 
     Index getNumCoords() const { return m_geo->getNumCoords(); }
@@ -133,11 +219,11 @@ template<>
 PrimitiveAdapter<Indexed>::PrimitiveAdapter(Indexed::const_ptr geo)
 : m_geo(geo)
 , m_numPrim(geo->getNumElements())
-, m_x(&geo->x()[0])
-, m_y(&geo->y()[0])
-, m_z(&geo->z()[0])
-, m_el(&geo->el()[0])
-, m_cl(m_geo->getNumCorners() > 0 ? &m_geo->cl()[0] : nullptr)
+, m_x(geo->x().data())
+, m_y(geo->y().data())
+, m_z(geo->z().data())
+, m_el(geo->el().data())
+, m_cl(m_geo->getNumCorners() > 0 ? m_geo->cl().data() : nullptr)
 {}
 
 template<>
@@ -236,7 +322,10 @@ VistleGeometryGenerator::VistleGeometryGenerator(std::shared_ptr<vistle::RenderO
 : m_ro(ro), m_geo(geo), m_normal(normal), m_mapped(mapped)
 {
     if (m_mapped) {
-        m_species = m_mapped->getAttribute(attribute::Species);
+        auto species = m_mapped->getAttribute(attribute::Species);
+        auto source = m_mapped->getAttribute(attribute::DataSource);
+        int sourceModule = source.empty() ? vistle::message::Id::Invalid : std::stoi(source);
+        m_colorMapKey = vistle::ColorMapKey(species, sourceModule);
     }
 }
 
@@ -245,9 +334,9 @@ void VistleGeometryGenerator::setOptions(const Options &options)
     m_options = options;
 }
 
-const std::string &VistleGeometryGenerator::species() const
+const vistle::ColorMapKey &VistleGeometryGenerator::colorMapKey() const
 {
-    return m_species;
+    return m_colorMapKey;
 }
 
 void VistleGeometryGenerator::setColorMaps(const OsgColorMapMap *colormaps)
@@ -286,6 +375,12 @@ void VistleGeometryGenerator::unlock()
     s_coverMutex.unlock();
 }
 
+// in order to not rely on guessing the normal mapping from the array size, store known mapping
+struct NormalsWithMapping {
+    osg::ref_ptr<osg::Vec3Array> array;
+    vistle::DataBase::Mapping mapping = vistle::DataBase::Unspecified;
+};
+
 template<class Geometry, class Array, class Mapped, bool normalize>
 struct DataAdapter;
 
@@ -293,9 +388,9 @@ template<class Geometry, class Mapped, bool normalize>
 struct DataAdapter<Geometry, osg::Vec3Array, Mapped, normalize> {
     DataAdapter(typename Geometry::const_ptr tri, typename Mapped::const_ptr mapped)
     : size(mapped->getSize())
-    , x(size > 0 ? &mapped->x()[0] : nullptr)
-    , y(size > 0 ? &mapped->y()[0] : nullptr)
-    , z(size > 0 ? &mapped->z()[0] : nullptr)
+    , x(size > 0 ? mapped->x().data() : nullptr)
+    , y(size > 0 ? mapped->y().data() : nullptr)
+    , z(size > 0 ? mapped->z().data() : nullptr)
     , mapping(mapped->guessMapping(tri))
     {}
     osg::Vec3 getValue(Index idx)
@@ -314,9 +409,9 @@ template<class Geometry, bool normalize>
 struct DataAdapter<Geometry, osg::FloatArray, const vistle::Vec<Scalar, 3>, normalize> {
     DataAdapter(typename Geometry::const_ptr tri, typename vistle::Vec<Scalar, 3>::const_ptr mapped)
     : size(mapped->getSize())
-    , x(size > 0 ? &mapped->x()[0] : nullptr)
-    , y(size > 0 ? &mapped->y()[0] : nullptr)
-    , z(size > 0 ? &mapped->z()[0] : nullptr)
+    , x(size > 0 ? mapped->x().data() : nullptr)
+    , y(size > 0 ? mapped->y().data() : nullptr)
+    , z(size > 0 ? mapped->z().data() : nullptr)
     , mapping(mapped->guessMapping(tri))
     {}
     float getValue(Index idx) { return Vector3(x[idx], y[idx], z[idx]).norm(); }
@@ -328,7 +423,7 @@ struct DataAdapter<Geometry, osg::FloatArray, const vistle::Vec<Scalar, 3>, norm
 template<class Geometry, bool normalize>
 struct DataAdapter<Geometry, osg::FloatArray, const vistle::Vec<Index>, normalize> {
     DataAdapter(typename Geometry::const_ptr tri, typename vistle::Vec<Index>::const_ptr mapped)
-    : size(mapped->getSize()), x(size > 0 ? &mapped->x()[0] : nullptr), mapping(mapped->guessMapping(tri))
+    : size(mapped->getSize()), x(size > 0 ? mapped->x().data() : nullptr), mapping(mapped->guessMapping(tri))
     {}
     float getValue(Index idx) { return x[idx]; }
     vistle::Index size = 0;
@@ -339,7 +434,7 @@ struct DataAdapter<Geometry, osg::FloatArray, const vistle::Vec<Index>, normaliz
 template<class Geometry, class Mapped, bool normalize>
 struct DataAdapter<Geometry, osg::FloatArray, Mapped, normalize> {
     DataAdapter(typename Geometry::const_ptr tri, typename Mapped::const_ptr mapped)
-    : size(mapped->getSize()), x(size > 0 ? &mapped->x()[0] : nullptr), mapping(mapped->guessMapping(tri))
+    : size(mapped->getSize()), x(size > 0 ? mapped->x().data() : nullptr), mapping(mapped->guessMapping(tri))
     {}
     float getValue(Index idx) { return x[idx]; }
     vistle::Index size = 0;
@@ -348,20 +443,20 @@ struct DataAdapter<Geometry, osg::FloatArray, Mapped, normalize> {
 };
 
 template<class Geometry, bool normalize>
-struct DataAdapter<Geometry, osg::Vec3Array, osg::Vec3Array, normalize> {
-    DataAdapter(typename Geometry::const_ptr tri, osg::Vec3Array *mapped)
-    : size(mapped->size()), mapped(size > 0 ? mapped : nullptr)
+struct DataAdapter<Geometry, osg::Vec3Array, NormalsWithMapping, normalize> {
+    DataAdapter(typename Geometry::const_ptr /*tri*/, NormalsWithMapping *normals)
+    : size(normals->array ? normals->array->size() : 0), mapping(normals->mapping), normals(normals->array.get())
     {}
     osg::Vec3 getValue(Index idx)
     {
-        osg::Vec3 val = (*mapped)[idx];
+        osg::Vec3 val = (*normals)[idx];
         if (normalize)
             val.normalize();
         return val;
     }
-    vistle::DataBase::Mapping mapping = vistle::DataBase::Vertex;
     vistle::Index size = 0;
-    osg::Vec3Array *mapped = nullptr;
+    vistle::DataBase::Mapping mapping = vistle::DataBase::Unspecified;
+    osg::Vec3Array *normals = nullptr;
 };
 
 template<class Geometry, class MappedPtr, class Array, bool normalize>
@@ -394,11 +489,13 @@ Array *applyTriangle(typename Geometry::const_ptr tri, MappedPtr mapped, const O
 
     const Index *cl = nullptr;
     if (tri->getNumCorners() > 0)
-        cl = &tri->cl()[0];
+        cl = tri->cl().data();
     bool buildConn = bin.ntri == InvalidIndex;
     if (buildConn) {
         bin.ntri = 0;
-        bin.vertexMap.resize(tri->getNumCoords(), InvalidIndex);
+        if (adap.mapping == vistle::DataBase::Vertex && options.indexedGeometry) {
+            bin.vertexMap.resize(tri->getNumCoords(), InvalidIndex);
+        }
     }
     Index vcount = 0;
     for (Index prim: bin.prim) {
@@ -423,19 +520,18 @@ Array *applyTriangle(typename Geometry::const_ptr tri, MappedPtr mapped, const O
                         ++bin.ntri;
                     for (Index k = 0; k < 3; ++k) {
                         Index v = k == 0 ? cl[begin] : cl[i + k];
-                        Index vm = bin.vertexMap[v];
-                        if (vm == InvalidIndex) {
-                            assert(buildConn);
-                            vm = vcount;
-                            bin.vertexMap[v] = vm;
+                        Index &vm = bin.vertexMap[v];
+                        if (buildConn) {
+                            if (vm == InvalidIndex) {
+                                assert(buildConn);
+                                vm = vcount;
+                            }
+                            bin.ncl.push_back(vm);
                         }
+                        assert(vm != InvalidIndex);
                         if (vm == vcount) {
                             ++vcount;
-
                             arr->push_back(adap.getValue(v));
-                        }
-                        if (buildConn) {
-                            bin.ncl.push_back(vm);
                         }
                     }
                 }
@@ -466,7 +562,7 @@ Array *applyTriangle(typename Geometry::const_ptr tri, MappedPtr mapped, const O
 }
 
 template<class Geometry>
-osg::Vec3Array *computeNormals(typename Geometry::const_ptr geometry, const Options &options)
+NormalsWithMapping computeNormals(typename Geometry::const_ptr geometry, const Options &options)
 {
     PrimitiveAdapter<Geometry> geo(geometry);
 
@@ -474,40 +570,43 @@ osg::Vec3Array *computeNormals(typename Geometry::const_ptr geometry, const Opti
     const Index numCoords = geometry->getNumCoords();
     const Index numPrim = geometry->getNumElements();
 
-    const Index *cl = &geometry->cl()[0];
-    const vistle::Scalar *x = &geometry->x()[0];
-    const vistle::Scalar *y = &geometry->y()[0];
-    const vistle::Scalar *z = &geometry->z()[0];
+    const Index *cl = geometry->cl().data();
+    const vistle::Scalar *x = geometry->x().data();
+    const vistle::Scalar *y = geometry->y().data();
+    const vistle::Scalar *z = geometry->z().data();
 
-    osg::Vec3Array *normals = new osg::Vec3Array;
+    NormalsWithMapping result;
+    result.array = new osg::Vec3Array;
+    osg::Vec3Array *normals = result.array.get();
     if (numCorners > 0) {
-        normals->resize(options.indexedGeometry ? numCoords : numCorners);
+        bool useVertexNormals = options.indexedGeometry;
+        result.mapping = useVertexNormals ? vistle::DataBase::Vertex : vistle::DataBase::Element;
+        normals->resize(useVertexNormals ? numCoords : numPrim);
         for (Index prim = 0; prim < numPrim; ++prim) {
             const Index begin = geo.getPrimitiveBegin(prim), end = geo.getPrimitiveBegin(prim + 1);
+            assert(end - begin >= 3);
             Index v0 = cl[begin + 0], v1 = cl[begin + 1], v2 = cl[begin + 2];
             osg::Vec3 u(x[v0], y[v0], z[v0]);
             osg::Vec3 v(x[v1], y[v1], z[v1]);
             osg::Vec3 w(x[v2], y[v2], z[v2]);
-            osg::Vec3 normal = (w - u) ^ (v - u) * -1;
+            osg::Vec3 normal = (v - u) ^ (w - u);
             normal.normalize();
 
-            if (options.indexedGeometry) {
+            if (useVertexNormals) {
                 for (Index c = begin; c < end; ++c) {
                     const Index v = cl[c];
                     (*normals)[v] += normal;
                 }
             } else {
-                for (Index c = begin; c < end; ++c) {
-                    const Index v = cl[c];
-                    (*normals)[v] = normal;
-                }
+                (*normals)[prim] = normal;
             }
         }
-        if (options.indexedGeometry) {
+        if (useVertexNormals) {
             for (Index v = 0; v < numCoords; ++v)
                 (*normals)[v].normalize();
         }
     } else {
+        result.mapping = vistle::DataBase::Vertex;
         for (Index prim = 0; prim < numPrim; ++prim) {
             const Index begin = geo.getPrimitiveBegin(prim), end = geo.getPrimitiveBegin(prim + 1);
             const Index c = begin;
@@ -522,7 +621,7 @@ osg::Vec3Array *computeNormals(typename Geometry::const_ptr geometry, const Opti
         }
     }
 
-    return normals;
+    return result;
 }
 
 osg::PrimitiveSet *buildTrianglesFromTriangles(const PrimitiveBin &bin, const Options &options, const Byte *ghost)
@@ -539,11 +638,9 @@ osg::PrimitiveSet *buildTrianglesFromTriangles(const PrimitiveBin &bin, const Op
                 continue;
             corners->push_back(cl[corner]);
         }
-#ifdef COVER_PLUGIN
         if (options.optimizeIndices) {
             opencover::tipsify(&(*corners)[0], corners->size());
         }
-#endif
         assert(ghost || corners->size() == numTri * 3);
         return corners;
     } else if (ghost) {
@@ -555,11 +652,9 @@ osg::PrimitiveSet *buildTrianglesFromTriangles(const PrimitiveBin &bin, const Op
                 continue;
             corners->push_back(corner);
         }
-#ifdef COVER_PLUGIN
         if (options.optimizeIndices) {
             opencover::tipsify(&(*corners)[0], corners->size());
         }
-#endif
         return corners;
     } else {
         return new osg::DrawArrays(osg::PrimitiveSet::TRIANGLES, 0, bin.ntri * 3);
@@ -582,11 +677,9 @@ osg::PrimitiveSet *buildTrianglesFromQuads(const PrimitiveBin &bin, const Option
                 continue;
             corners->push_back(cl[corner]);
         }
-#ifdef COVER_PLUGIN
         if (options.optimizeIndices) {
             opencover::tipsify(&(*corners)[0], corners->size());
         }
-#endif
         assert(ghost || corners->size() == numTri * 3);
         return corners;
     } else if (ghost) {
@@ -598,11 +691,9 @@ osg::PrimitiveSet *buildTrianglesFromQuads(const PrimitiveBin &bin, const Option
                 continue;
             corners->push_back(corner);
         }
-#ifdef COVER_PLUGIN
         if (options.optimizeIndices) {
             opencover::tipsify(&(*corners)[0], corners->size());
         }
-#endif
         return corners;
     } else {
         return new osg::DrawArrays(osg::PrimitiveSet::TRIANGLES, 0, bin.ntri * 3);
@@ -633,11 +724,9 @@ osg::PrimitiveSet *buildTriangles(const PrimitiveBin &bin, const Index *el, cons
             }
             begin = end;
         }
-#ifdef COVER_PLUGIN
         if (options.optimizeIndices) {
             opencover::tipsify(&(*corners)[0], corners->size());
         }
-#endif
         return corners;
     } else if (ghost) {
         auto corners = new osg::DrawElementsUInt(osg::PrimitiveSet::TRIANGLES, 0);
@@ -658,11 +747,9 @@ osg::PrimitiveSet *buildTriangles(const PrimitiveBin &bin, const Index *el, cons
             }
             begin = end;
         }
-#ifdef COVER_PLUGIN
         if (options.optimizeIndices) {
             opencover::tipsify(&(*corners)[0], corners->size());
         }
-#endif
         return corners;
     } else {
         return new osg::DrawArrays(osg::PrimitiveSet::TRIANGLES, 0, bin.ntri * 3);
@@ -678,12 +765,6 @@ float getValue(typename MappedObject::const_ptr data, Index idx)
 }
 
 template<>
-float getValue<vistle::Texture1D>(typename vistle::Texture1D::const_ptr data, Index idx)
-{
-    return data->coords()[idx];
-}
-
-template<>
 float getValue<vistle::Vec<Scalar, 3>>(typename vistle::Vec<Scalar, 3>::const_ptr data, Index idx)
 {
     auto x = data->x()[idx];
@@ -694,7 +775,7 @@ float getValue<vistle::Vec<Scalar, 3>>(typename vistle::Vec<Scalar, 3>::const_pt
 
 template<class MappedObject>
 osg::FloatArray *buildArray(typename MappedObject::const_ptr data, Coords::const_ptr coords, std::stringstream &debug,
-                            const Options &options)
+                            const Options &options, std::vector<Index> *multiplicity = nullptr)
 {
     if (!data)
         return nullptr;
@@ -714,8 +795,17 @@ osg::FloatArray *buildArray(typename MappedObject::const_ptr data, Coords::const
         tc = new osg::FloatArray;
         const Index *cl = nullptr;
         if (indexed && indexed->getNumCorners() > 0)
-            cl = &indexed->cl()[0];
-        if (options.indexedGeometry || !cl) {
+            cl = indexed->cl().data();
+        if (multiplicity) {
+            for (Index idx = 0; idx < multiplicity->size(); ++idx) {
+                const Index mult = (*multiplicity)[idx];
+                Index v = idx;
+                if (cl)
+                    v = cl[idx];
+                for (Index count = 0; count < mult; ++count)
+                    tc->push_back(getValue<MappedObject>(data, v));
+            }
+        } else if (options.indexedGeometry || !cl) {
             const auto numCoords = coords->getSize();
             const auto ntc = data->getSize();
             if (numCoords == ntc) {
@@ -729,7 +819,7 @@ osg::FloatArray *buildArray(typename MappedObject::const_ptr data, Coords::const
                       << std::endl;
             }
         } else if (indexed && cl) {
-            const auto el = &indexed->el()[0];
+            const auto el = indexed->el().data();
             const auto numElements = indexed->getNumElements();
             for (Index index = 0; index < numElements; ++index) {
                 const Index num = el[index + 1] - el[index];
@@ -742,18 +832,37 @@ osg::FloatArray *buildArray(typename MappedObject::const_ptr data, Coords::const
     } else if (mapping == vistle::DataBase::Element) {
         tc = new osg::FloatArray;
         if (indexed) {
-            const auto el = &indexed->el()[0];
+            const auto el = indexed->el().data();
             const auto numElements = indexed->getNumElements();
-            for (Index index = 0; index < numElements; ++index) {
-                const Index num = el[index + 1] - el[index];
-                for (Index n = 0; n < num; n++) {
-                    tc->push_back(getValue<MappedObject>(data, index));
+            if (multiplicity) {
+                for (Index index = 0; index < numElements; ++index) {
+                    const Index num = el[index + 1] - el[index];
+                    for (Index n = 0; n < num; n++) {
+                        const Index mult = (*multiplicity)[index];
+                        for (Index count = 0; count < mult; ++count)
+                            tc->push_back(getValue<MappedObject>(data, index));
+                    }
+                }
+            } else {
+                for (Index index = 0; index < numElements; ++index) {
+                    const Index num = el[index + 1] - el[index];
+                    for (Index n = 0; n < num; n++) {
+                        tc->push_back(getValue<MappedObject>(data, index));
+                    }
                 }
             }
         } else {
             const auto numCoords = coords->getSize();
-            for (Index index = 0; index < numCoords; ++index) {
-                tc->push_back(getValue<MappedObject>(data, index));
+            if (multiplicity) {
+                for (Index index = 0; index < numCoords; ++index) {
+                    const Index mult = (*multiplicity)[index];
+                    for (Index count = 0; count < mult; ++count)
+                        tc->push_back(getValue<MappedObject>(data, index));
+                }
+            } else {
+                for (Index index = 0; index < numCoords; ++index) {
+                    tc->push_back(getValue<MappedObject>(data, index));
+                }
             }
         }
     } else {
@@ -826,32 +935,60 @@ bool fillTexture(std::stringstream &debug, S *tex, Index sx, Index sy, typename 
     return false;
 }
 
-const OsgColorMap *VistleGeometryGenerator::getColorMap(const std::string &species) const
+const OsgColorMap *VistleGeometryGenerator::getColorMap(const vistle::ColorMapKey &key) const
 {
-#ifdef COVER_PLUGIN
     std::lock_guard<std::mutex> lock(s_coverMutex);
     if (m_colormaps) {
-        auto it = m_colormaps->find(species);
+        auto it = m_colormaps->find(key);
         if (it != m_colormaps->end()) {
             return &it->second;
         }
     }
-#endif
     return nullptr;
 }
 
-osg::Geode *VistleGeometryGenerator::operator()(osg::ref_ptr<osg::StateSet> defaultState)
+std::string getAttribute(const std::string &name, const vistle::Object::const_ptr data,
+                         const vistle::Object::const_ptr grid = nullptr)
 {
-    if (m_ro)
-        m_ro->updateBounds();
+    if (data && data->hasAttribute(name))
+        return data->getAttribute(name);
+    if (grid && grid->hasAttribute(name))
+        return grid->getAttribute(name);
+    return "";
+}
 
-    if (!m_geo)
-        return nullptr;
+osg::Material *createSolidMaterial(const std::string &name, const vistle::Vector4 &color)
+{
+    osg::Material *material = new osg::Material;
+    material->setName(name + ".material");
+    material->setAmbient(osg::Material::FRONT_AND_BACK, osg::Vec4(color[0], color[1], color[2], color[3]));
+    material->setDiffuse(osg::Material::FRONT_AND_BACK, osg::Vec4(color[0], color[1], color[2], color[3]));
+    material->setSpecular(osg::Material::FRONT_AND_BACK, osg::Vec4(0.2, 0.2, 0.2, color[3]));
+    material->setColorMode(osg::Material::AMBIENT_AND_DIFFUSE);
+    return material;
+}
 
-    std::string nodename = m_geo->getName();
+template<template<typename> class Wrapper, typename Tuple>
+struct TransformTuple;
 
-    std::stringstream debug;
-    debug << nodename << " ";
+template<template<typename> class Wrapper, typename... Ts>
+struct TransformTuple<Wrapper, std::tuple<Ts...>> {
+    using type = std::tuple<Wrapper<Ts>...>;
+};
+
+template<template<typename> class Wrapper, typename Tuple>
+using TransformTuple_t = typename TransformTuple<Wrapper, Tuple>::type;
+
+using VecTypes = std::tuple<vistle::Vec<Scalar>, vistle::Vec<Scalar, 3>, vistle::Vec<Index>, vistle::Vec<Byte>>;
+
+
+VistleGeometryGenerator::NodeInfo VistleGeometryGenerator::gatherNodeInfo()
+{
+    NodeInfo info;
+    info.nodename = m_geo->getName();
+
+    std::stringstream &debug = info.debug;
+    debug << info.nodename << " ";
     debug << "[";
     debug << (m_geo ? "G" : ".");
     debug << (m_normal ? "N" : ".");
@@ -872,52 +1009,32 @@ osg::Geode *VistleGeometryGenerator::operator()(osg::ref_ptr<osg::StateSet> defa
 
     debug << "b " << b << ", t " << t << " ";
 
-    bool lighted = true;
-    osg::Geode *geode = new osg::Geode();
-    geode->setName(nodename);
 
     std::vector<osg::ref_ptr<osg::Drawable>> draw;
-    osg::ref_ptr<osg::StateSet> state;
+    auto &state = info.state;
 
     bool transparent = false;
     bool forceOpaque = false;
-    if (m_geo && m_geo->hasAttribute(attribute::Transparent)) {
-        transparent = m_geo->getAttribute(attribute::Transparent) != "false";
+    if (auto t = getAttribute(attribute::Transparent, m_mapped, m_geo); !t.empty()) {
+        transparent = t != "false";
         forceOpaque = !transparent;
-    }
-
-    size_t numPrimitives = m_options.numPrimitives;
-    if (m_geo && m_geo->hasAttribute(attribute::BinNumPrimitives)) {
-        auto np = m_geo->getAttribute(attribute::BinNumPrimitives);
-        numPrimitives = atol(np.c_str());
     }
 
     osg::Material *material = nullptr;
     if (m_ro && m_ro->hasSolidColor) {
         const auto &c = m_ro->solidColor;
-        material = new osg::Material;
-        material->setName(nodename + ".material");
-        material->setAmbient(osg::Material::FRONT_AND_BACK, osg::Vec4(c[0], c[1], c[2], c[3]));
-        material->setDiffuse(osg::Material::FRONT_AND_BACK, osg::Vec4(c[0], c[1], c[2], c[3]));
-        material->setSpecular(osg::Material::FRONT_AND_BACK, osg::Vec4(0.2, 0.2, 0.2, c[3]));
-        material->setColorMode(osg::Material::AMBIENT_AND_DIFFUSE);
+        material = createSolidMaterial(info.nodename, c);
         if (c[3] > 0.f && c[3] < 1.f)
             transparent = true;
     }
+
     if (forceOpaque) {
         transparent = false;
     }
-
-    if (defaultState) {
-        state = new osg::StateSet(*defaultState);
+    if (transparent) {
+        state = opencover::VRSceneGraph::instance()->loadTransparentGeostate();
     } else {
-#ifdef COVER_PLUGIN
-        if (transparent) {
-            state = opencover::VRSceneGraph::instance()->loadTransparentGeostate();
-        } else {
-            state = opencover::VRSceneGraph::instance()->loadDefaultGeostate();
-        }
-#endif
+        state = opencover::VRSceneGraph::instance()->loadDefaultGeostate();
     }
     if (!state) {
         state = new osg::StateSet;
@@ -926,500 +1043,726 @@ osg::Geode *VistleGeometryGenerator::operator()(osg::ref_ptr<osg::StateSet> defa
             state->setMode(GL_BLEND, osg::StateAttribute::ON);
         }
     }
-    state->setName(nodename + ".state");
+    if (auto depthOnly = getAttribute(attribute::DepthOnly, m_mapped, m_geo); !depthOnly.empty()) {
+        state->setRenderBinDetails(-1, "RenderBin");
+        state->setNestRenderBins(false);
+        state->setAttributeAndModes(new osg::ColorMask(false, false, false, false), osg::StateAttribute::ON);
+    }
+
+    state->setName(info.nodename + ".state");
     if (material)
         state->setAttribute(material);
 
-    vistle::Normals::const_ptr normals = vistle::Normals::as(m_normal);
-    if (normals) {
-        auto m = normals->guessMapping(m_geo);
+    info.normals = vistle::Normals::as(m_normal);
+    if (info.normals) {
+        auto m = info.normals->guessMapping(m_geo);
         if (m != vistle::DataBase::Vertex) {
             m_options.indexedGeometry = false;
-            debug << "NoIndex: normals ";
+            info.debug << "NoIndex: normals ";
         }
     }
 
-    bool dataValid = false;
-    bool textureValid = false;
-#ifdef COVER_PLUGIN
-    const OsgColorMap *colormap = nullptr;
-    bool haveSpheres = false;
-    bool correctDepth = true;
-    if (m_geo && m_geo->hasAttribute(attribute::ApproximateDepth)) {
-        correctDepth = m_geo->getAttribute(attribute::ApproximateDepth) != "true";
-    }
-#endif
     vistle::DataBase::const_ptr database = vistle::DataBase::as(m_mapped);
-    vistle::DataBase::Mapping mapping = vistle::DataBase::Unspecified;
+
     if (database) {
-        mapping = database->guessMapping(m_geo);
-        if (mapping != vistle::DataBase::Vertex) {
+        info.mapping = database->guessMapping(m_geo);
+        if (info.mapping != vistle::DataBase::Vertex) {
             m_options.indexedGeometry = false;
-            debug << "NoIndex: data ";
+            info.debug << "NoIndex: data ";
         }
     }
 
-    vistle::Texture1D::const_ptr tex = vistle::Texture1D::as(m_mapped);
-    vistle::Vec<Scalar>::const_ptr sdata = vistle::Vec<Scalar>::as(m_mapped);
-    vistle::Vec<Scalar, 3>::const_ptr vdata = vistle::Vec<Scalar, 3>::as(m_mapped);
-    vistle::Vec<Index>::const_ptr idata = vistle::Vec<Index>::as(m_mapped);
-    vistle::Vec<Byte>::const_ptr bdata = vistle::Vec<Byte>::as(m_mapped);
-    if (tex) {
-        sdata.reset();
-    } else if (sdata || vdata || idata || bdata) {
-#ifdef COVER_PLUGIN
-        colormap = getColorMap(m_species);
-#endif
+    if (m_mapped && meta::dispatch_by_type<VecTypes>(*m_mapped, []<typename T>() {})) {
+        info.colormap = getColorMap(m_colorMapKey);
     } else if (database) {
-        debug << "Unsupported mapped data: type=" << Object::toString(database->getType()) << " ("
-              << database->getType() << ")";
+        info.debug << "Unsupported mapped data: type=" << Object::toString(database->getType()) << " ("
+                   << database->getType() << ")";
     }
 
-    GeometryCache cache;
-    bool cached = false;
-    ResultCache<GeometryCache>::Entry *cacheEntry = nullptr;
-    if (m_cache) {
-        cacheEntry = m_cache->getOrLock(m_geo->getName(), cache);
-        if (!cacheEntry)
-            cached = true;
-        if (cached)
-            debug << "cached ";
+    info.numPrimitives = m_options.numPrimitives;
+    if (auto np = getAttribute(attribute::BinNumPrimitives, m_mapped, m_geo); !np.empty()) {
+        info.numPrimitives = atol(np.c_str());
     }
 
-    const Byte *ghost = nullptr;
-    switch (m_geo->getType()) {
-    case vistle::Object::PLACEHOLDER: {
-        vistle::PlaceHolder::const_ptr ph = vistle::PlaceHolder::as(m_geo);
-        debug << "Placeholder [" << ph->originalName() << "]";
-        if (isSupported(ph->originalType())) {
-            nodename = ph->originalName();
-            geode->setName(nodename);
+    return info;
+}
+
+void addFromCache(osg::Geometry *geom, GeometryCache &cache, unsigned nbin)
+{
+    std::unique_lock<GeometryCache> guard(cache);
+    geom->setVertexArray(cache.vertices[nbin]);
+    geom->addPrimitiveSet(cache.primitives[nbin]);
+    geom->setNormalArray(cache.normals[nbin]);
+}
+
+void storeInCache(GeometryCache &cache, osg::Vec3Array *vertices, osg::PrimitiveSet *ps, osg::Vec3Array *normals)
+{
+    // std::unique_lock<GeometryCache> guard(cache);
+    cache.vertices.push_back(vertices);
+    cache.primitives.push_back(ps);
+    cache.normals.push_back(normals);
+}
+
+osg::Drawable *VistleGeometryGenerator::handlePoints(NodeInfo &info)
+{
+    m_options.indexedGeometry = false;
+
+    vistle::Points::const_ptr points = vistle::Points::as(m_geo);
+    assert(points);
+    const Index numVertices = points->getNumPoints();
+
+    auto radius = points->radius();
+
+    info.debug << "Points: [ #v " << numVertices << (radius ? " with radius" : "") << " ]";
+    const vistle::Scalar *x = points->x().data();
+    const vistle::Scalar *y = points->y().data();
+    const vistle::Scalar *z = points->z().data();
+
+    info.state->setAttribute(new osg::Point(2.0f), osg::StateAttribute::ON);
+
+
+    auto geom = new osg::Geometry();
+
+    if (numVertices > 0) {
+        if (info.cached) {
+            std::unique_lock<GeometryCache> guard(info.cache);
+            geom->setVertexArray(info.cache.vertices.front());
+            geom->addPrimitiveSet(info.cache.primitives.front());
+        } else {
+            osg::ref_ptr<osg::Vec3Array> vertices = new osg::Vec3Array();
+            for (Index v = 0; v < numVertices; v++)
+                vertices->push_back(osg::Vec3(x[v], y[v], z[v]));
+
+            geom->setVertexArray(vertices.get());
+            auto ps = new osg::DrawArrays(osg::PrimitiveSet::POINTS, 0, numVertices);
+            geom->addPrimitiveSet(ps);
+            if (m_cache) {
+                info.cache.vertices.push_back(vertices);
+                info.cache.primitives.push_back(ps);
+            }
         }
-        break;
+
+        if (radius) {
+            info.haveSpheres = true;
+            const vistle::Scalar *r = radius->x().data();
+
+            osg::ref_ptr<osg::FloatArray> rad = new osg::FloatArray();
+            rad->reserve(numVertices);
+            for (Index v = 0; v < numVertices; v++)
+                rad->push_back(r[v]);
+            geom->setVertexAttribArray(RadiusAttrib, rad, osg::Array::BIND_PER_VERTEX);
+
+            geom->setUseDisplayList(false);
+            geom->setSupportsDisplayList(false);
+            geom->setUseVertexBufferObjects(true);
+
+            if (!info.colormap) {
+                // required for applying shader
+                info.colormap = getColorMap(ColorMapKey());
+            }
+        } else {
+            info.lighted = false;
+        }
+    }
+    auto [min, max] = points->getBounds();
+    geom->setInitialBound(osg::BoundingBox({min.x(), min.y(), min.z()}, {max.x(), max.y(), max.z()}));
+    return geom;
+}
+
+std::vector<osg::ref_ptr<osg::Drawable>> VistleGeometryGenerator::handleLayerGrid(NodeInfo &info)
+{
+    static_assert(TileSize >= 4,
+                  "TileSize needs to be at least four (start and end border and repeated border vertices)");
+    vistle::LayerGrid::const_ptr lg = vistle::LayerGrid::as(m_geo);
+    const Index numVertices = lg->getNumVertices();
+
+    info.debug << "LayerGrid: [ #v " << numVertices << " (" << lg->getNumDivisions(0) << " " << lg->getNumDivisions(1)
+               << " " << lg->getNumDivisions(2) << ") ]";
+
+    Index dims[3] = {
+        lg->getNumDivisions(0),
+        lg->getNumDivisions(1),
+        lg->getNumDivisions(2),
+    };
+
+    HeightMap::DataMode dmode = HeightMap::NoData;
+    if (info.mapping == DataBase::Vertex)
+        dmode = HeightMap::VertexData;
+    else if (info.mapping == DataBase::Element)
+        dmode = HeightMap::CellData;
+
+    if (dmode == HeightMap::NoData) {
+        info.colormap = getColorMap(ColorMapKey());
+    } else {
+        info.dataValid = true;
     }
 
-    case vistle::Object::POINTS: {
+    const auto dx = lg->dist()[0];
+    const auto dy = lg->dist()[1];
+    std::vector<osg::ref_ptr<osg::Drawable>> draw;
+    for (Index l = 0; l < dims[2]; ++l) {
+        std::array<unsigned int, 4> borderWidth = {0, 0, 0, 0};
+        borderWidth[2] = 0;
+        borderWidth[3] = (TileSize >= dims[1]) ? 0 : 1;
+        for (Index y = 0; y < dims[1]; y += TileSize - 1 - 2 * borderWidth[3]) {
+            Index sy = std::min(TileSize, dims[1] - y);
+            borderWidth[3] = (y + TileSize - borderWidth[2] >= dims[1]) ? 0 : 1;
+            //std::cerr << "y=" << y << ", b=" << borderWidth[2] << "," << borderWidth[3] << std::endl;
+            //debug << "y=" << y << ", b=" << borderWidth[2] << "," << borderWidth[3] << std::endl;
+            borderWidth[0] = 0;
+            borderWidth[1] = (TileSize >= dims[0]) ? 0 : 1;
+            for (Index x = 0; x < dims[0]; x += TileSize - 1 - 2 * borderWidth[1]) {
+                Index sx = std::min(TileSize, dims[0] - x);
+                borderWidth[1] = (x + TileSize - borderWidth[0] >= dims[0]) ? 0 : 1;
+
+                auto hf = new HeightMap;
+                hf->setOrigin(osg::Vec3(lg->min()[0] + dx * x, lg->min()[1] + dy * y, 0.));
+                hf->setXInterval(dx);
+                hf->setYInterval(dy);
+
+                hf->setBorderWidth(borderWidth);
+                hf->allocate(sx, sy, dmode);
+                auto height = hf->getHeights();
+                auto data = hf->getData();
+
+                fillTexture<LayerGrid>(info.debug, height, sx, sy, lg, dims, x, y, l);
+                if (m_mapped) {
+                    meta::dispatch_by_type<VecTypes>(*m_mapped, [&]<typename T>() {
+                        fillTexture<T>(info.debug, data, sx, sy, std::static_pointer_cast<const T>(m_mapped), dims, x,
+                                       y, l);
+                    });
+                }
+
+                hf->dirty();
+                hf->build();
+                draw.push_back(hf);
+
+                borderWidth[0] = borderWidth[1];
+            }
+
+            borderWidth[2] = borderWidth[3];
+        }
+    }
+    m_options.indexedGeometry = false;
+    return draw;
+}
+
+std::vector<osg::ref_ptr<osg::Drawable>> VistleGeometryGenerator::handleTriangles(NodeInfo &info)
+{
+    vistle::Triangles::const_ptr triangles = vistle::Triangles::as(m_geo);
+
+    const Index numCorners = triangles->getNumCorners();
+    const Index numVertices = triangles->getNumVertices();
+    if (numCorners == 0) {
         m_options.indexedGeometry = false;
+    }
+    const Byte *ghost = nullptr;
+    if (triangles->ghost().size() > 0)
+        ghost = triangles->ghost().data();
 
-        vistle::Points::const_ptr points = vistle::Points::as(m_geo);
-        assert(points);
-        const Index numVertices = points->getNumPoints();
+    info.debug << "Triangles: [ #c " << numCorners << ", #v " << numVertices
+               << ", indexed=" << (m_options.indexedGeometry ? "t" : "f") << " ]";
 
-        auto radius = points->radius();
+    NormalsWithMapping gnormals;
+    if (!info.cached && !info.normals)
+        gnormals = computeNormals<vistle::Triangles>(triangles, m_options);
 
-        debug << "Points: [ #v " << numVertices << (radius ? " with radius" : "") << " ]";
-        const vistle::Scalar *x = &points->x()[0];
-        const vistle::Scalar *y = &points->y()[0];
-        const vistle::Scalar *z = &points->z()[0];
-
-        state->setAttribute(new osg::Point(2.0f), osg::StateAttribute::ON);
-
+    auto bins = binPrimitives<vistle::Triangles>(triangles, info.numPrimitives);
+    info.debug << " #bins: " << bins.size();
+    std::vector<osg::ref_ptr<osg::Drawable>> draw;
+    unsigned nbin = 0;
+    for (auto bin: bins) {
         auto geom = new osg::Geometry();
         draw.push_back(geom);
 
-        if (numVertices > 0) {
-            if (cached) {
-                std::unique_lock<GeometryCache> guard(cache);
-                geom->setVertexArray(cache.vertices.front());
-                geom->addPrimitiveSet(cache.primitives.front());
-            } else {
-                osg::ref_ptr<osg::Vec3Array> vertices = new osg::Vec3Array();
-                for (Index v = 0; v < numVertices; v++)
-                    vertices->push_back(osg::Vec3(x[v], y[v], z[v]));
-
-                geom->setVertexArray(vertices.get());
-                auto ps = new osg::DrawArrays(osg::PrimitiveSet::POINTS, 0, numVertices);
-                geom->addPrimitiveSet(ps);
-                if (m_cache) {
-                    cache.vertices.push_back(vertices);
-                    cache.primitives.push_back(ps);
-                }
-            }
-
-#ifdef COVER_PLUGIN
-            if (radius) {
-                haveSpheres = true;
-                const vistle::Scalar *r = &radius->x()[0];
-
-                osg::ref_ptr<osg::FloatArray> rad = new osg::FloatArray();
-                rad->reserve(numVertices);
-                for (Index v = 0; v < numVertices; v++)
-                    rad->push_back(r[v]);
-                geom->setVertexAttribArray(RadiusAttrib, rad, osg::Array::BIND_PER_VERTEX);
-
-                geom->setUseDisplayList(false);
-                geom->setSupportsDisplayList(false);
-                geom->setUseVertexBufferObjects(true);
-
-                if (!colormap) {
-                    // required for applying shader
-                    colormap = getColorMap("");
-                }
-            } else
-#endif
-            {
-                lighted = false;
-            }
-        }
-        break;
-    }
-#ifdef COVER_PLUGIN
-    case vistle::Object::LAYERGRID: {
-        static_assert(TileSize >= 4,
-                      "TileSize needs to be at least four (start and end border and repeated border vertices)");
-        vistle::LayerGrid::const_ptr lg = vistle::LayerGrid::as(m_geo);
-        const Index numVertices = lg->getNumVertices();
-
-        debug << "LayerGrid: [ #v " << numVertices << " (" << lg->getNumDivisions(0) << " " << lg->getNumDivisions(1)
-              << " " << lg->getNumDivisions(2) << ") ]";
-
-        Index dims[3] = {
-            lg->getNumDivisions(0),
-            lg->getNumDivisions(1),
-            lg->getNumDivisions(2),
-        };
-
-        HeightMap::DataMode dmode = HeightMap::NoData;
-        if (mapping == DataBase::Vertex)
-            dmode = HeightMap::VertexData;
-        else if (mapping == DataBase::Element)
-            dmode = HeightMap::CellData;
-
-        if (dmode == HeightMap::NoData) {
-            colormap = getColorMap("");
+        auto &cache = info.cache;
+        if (info.cached) {
+            addFromCache(geom, cache, nbin);
         } else {
-            dataValid = true;
+            osg::ref_ptr<osg::Vec3Array> vertices =
+                applyTriangle<Triangles, Triangles::const_ptr, osg::Vec3Array, false>(triangles, triangles, m_options,
+                                                                                      bin);
+            geom->setVertexArray(vertices);
+
+            auto ps = buildTrianglesFromTriangles(bin, m_options, ghost);
+            geom->addPrimitiveSet(ps);
+
+            osg::ref_ptr<osg::Vec3Array> norm = applyTriangle<Triangles, Normals::const_ptr, osg::Vec3Array, true>(
+                triangles, info.normals, m_options, bin);
+            if (!norm)
+                norm = applyTriangle<Triangles, NormalsWithMapping *, osg::Vec3Array, false>(
+                    triangles, gnormals.array ? &gnormals : nullptr, m_options, bin);
+            geom->setNormalArray(norm.get());
+            storeInCache(cache, vertices, ps, norm);
+        }
+        osg::ref_ptr<osg::FloatArray> fl;
+
+        if (m_mapped) {
+            meta::dispatch_by_type<VecTypes>(*m_mapped, [&]<typename T>() {
+                fl = applyTriangle<Triangles, typename T::const_ptr, osg::FloatArray, false>(
+                    triangles, std::static_pointer_cast<const T>(m_mapped), m_options, bin);
+            });
         }
 
-        const auto dx = lg->dist()[0];
-        const auto dy = lg->dist()[1];
-        for (Index l = 0; l < dims[2]; ++l) {
-            std::array<unsigned int, 4> borderWidth = {0, 0, 0, 0};
-            borderWidth[2] = 0;
-            borderWidth[3] = (TileSize >= dims[1]) ? 0 : 1;
-            for (Index y = 0; y < dims[1]; y += TileSize - 1 - 2 * borderWidth[3]) {
-                Index sy = std::min(TileSize, dims[1] - y);
-                borderWidth[3] = (y + TileSize - borderWidth[2] >= dims[1]) ? 0 : 1;
-                //std::cerr << "y=" << y << ", b=" << borderWidth[2] << "," << borderWidth[3] << std::endl;
-                //debug << "y=" << y << ", b=" << borderWidth[2] << "," << borderWidth[3] << std::endl;
-                borderWidth[0] = 0;
-                borderWidth[1] = (TileSize >= dims[0]) ? 0 : 1;
-                for (Index x = 0; x < dims[0]; x += TileSize - 1 - 2 * borderWidth[1]) {
-                    Index sx = std::min(TileSize, dims[0] - x);
-                    borderWidth[1] = (x + TileSize - borderWidth[0] >= dims[0]) ? 0 : 1;
+        if (fl) {
+            geom->setVertexAttribArray(DataAttrib, fl);
+            info.dataValid = true;
+        }
 
-                    auto hf = new HeightMap;
-                    hf->setOrigin(osg::Vec3(lg->min()[0] + dx * x, lg->min()[1] + dy * y, 0.));
-                    hf->setXInterval(dx);
-                    hf->setYInterval(dy);
+        bin.clear();
+        ++nbin;
+    }
+    return draw;
+}
 
-                    hf->setBorderWidth(borderWidth);
-                    hf->allocate(sx, sy, dmode);
-                    auto height = hf->getHeights();
-                    auto data = hf->getData();
+std::vector<osg::ref_ptr<osg::Drawable>> VistleGeometryGenerator::handleQuads(NodeInfo &info)
+{
+    vistle::Quads::const_ptr quads = vistle::Quads::as(m_geo);
 
-                    fillTexture<LayerGrid>(debug, height, sx, sy, lg, dims, x, y, l);
-                    if (sdata) {
-                        fillTexture<Vec<Scalar, 1>>(debug, data, sx, sy, sdata, dims, x, y, l);
-                    } else if (vdata) {
-                        fillTexture<Vec<Scalar, 3>>(debug, data, sx, sy, vdata, dims, x, y, l);
-                    } else if (idata) {
-                        fillTexture<Vec<Index>>(debug, data, sx, sy, idata, dims, x, y, l);
-                    } else if (bdata) {
-                        fillTexture<Vec<Byte>>(debug, data, sx, sy, bdata, dims, x, y, l);
-                    } else if (tex) {
-                        fillTexture<Texture1D>(debug, data, sx, sy, tex, dims, x, y, l);
+    const Index numCorners = quads->getNumCorners();
+    const Index numVertices = quads->getNumVertices();
+    if (numCorners == 0) {
+        m_options.indexedGeometry = false;
+    }
+    const Byte *ghost = nullptr;
+    if (quads->ghost().size() > 0)
+        ghost = quads->ghost().data();
+
+    info.debug << "Quads: [ #c " << numCorners << ", #v " << numVertices
+               << ", indexed=" << (m_options.indexedGeometry ? "t" : "f") << " ]";
+
+    NormalsWithMapping gnormals;
+    if (!info.cached && !info.normals)
+        gnormals = computeNormals<vistle::Quads>(quads, m_options);
+
+    auto bins = binPrimitives<vistle::Quads>(quads, info.numPrimitives);
+    info.debug << " #bins: " << bins.size();
+
+    unsigned nbin = 0;
+    std::vector<osg::ref_ptr<osg::Drawable>> draw;
+    for (auto bin: bins) {
+        auto geom = new osg::Geometry();
+        draw.push_back(geom);
+        if (info.cached) {
+            addFromCache(geom, info.cache, nbin);
+        } else {
+            osg::ref_ptr<osg::Vec3Array> vertices =
+                applyTriangle<Quads, Quads::const_ptr, osg::Vec3Array, false>(quads, quads, m_options, bin);
+            geom->setVertexArray(vertices);
+
+            auto ps = buildTrianglesFromQuads(bin, m_options, ghost);
+            geom->addPrimitiveSet(ps);
+
+            osg::ref_ptr<osg::Vec3Array> norm =
+                applyTriangle<Quads, Normals::const_ptr, osg::Vec3Array, true>(quads, info.normals, m_options, bin);
+            if (!norm)
+                norm = applyTriangle<Quads, NormalsWithMapping *, osg::Vec3Array, false>(
+                    quads, gnormals.array ? &gnormals : nullptr, m_options, bin);
+            geom->setNormalArray(norm.get());
+            storeInCache(info.cache, vertices, ps, norm);
+        }
+
+        osg::ref_ptr<osg::FloatArray> fl;
+        if (m_mapped) {
+            meta::dispatch_by_type<VecTypes>(*m_mapped, [&]<typename T>() {
+                fl = applyTriangle<Quads, typename T::const_ptr, osg::FloatArray, false>(
+                    quads, std::static_pointer_cast<const T>(m_mapped), m_options, bin);
+            });
+        }
+
+        if (fl) {
+            geom->setVertexAttribArray(DataAttrib, fl);
+            info.dataValid = true;
+        }
+
+        bin.clear();
+        ++nbin;
+    }
+    return draw;
+}
+
+
+std::vector<osg::ref_ptr<osg::Drawable>> VistleGeometryGenerator::handlePolygons(NodeInfo &info)
+{
+    vistle::Polygons::const_ptr polygons = vistle::Polygons::as(m_geo);
+
+    const Index numElements = polygons->getNumElements();
+    const Index numCorners = polygons->getNumCorners();
+    const Index numVertices = polygons->getNumVertices();
+    if (numCorners == 0) {
+        m_options.indexedGeometry = false;
+    }
+    const Byte *ghost = nullptr;
+    if (polygons->ghost().size() > 0)
+        ghost = polygons->ghost().data();
+
+    info.debug << "Polygons: [ #c " << numCorners << ", #e " << numElements << ", #v " << numVertices
+               << ", indexed=" << (m_options.indexedGeometry ? "t" : "f") << " ]";
+
+    const Index *el = polygons->el().data();
+
+    NormalsWithMapping gnormals;
+    if (!info.cached && !info.normals)
+        gnormals = computeNormals<vistle::Indexed>(polygons, m_options);
+
+    auto bins = binPrimitives<vistle::Indexed>(polygons, info.numPrimitives);
+    info.debug << " #bins: " << bins.size();
+
+    std::vector<osg::ref_ptr<osg::Drawable>> draw;
+    unsigned nbin = 0;
+    for (auto bin: bins) {
+        auto geom = new osg::Geometry();
+        draw.push_back(geom);
+
+        if (info.cached) {
+            addFromCache(geom, info.cache, nbin);
+        } else {
+            osg::ref_ptr<osg::Vec3Array> vertices =
+                applyTriangle<Indexed, Polygons::const_ptr, osg::Vec3Array, false>(polygons, polygons, m_options, bin);
+            geom->setVertexArray(vertices);
+
+            auto ps = buildTriangles(bin, el, m_options, ghost);
+            geom->addPrimitiveSet(ps);
+
+            osg::ref_ptr<osg::Vec3Array> norm = applyTriangle<Indexed, Normals::const_ptr, osg::Vec3Array, true>(
+                polygons, info.normals, m_options, bin);
+            if (!norm)
+                norm = applyTriangle<Indexed, NormalsWithMapping *, osg::Vec3Array, false>(
+                    polygons, gnormals.array ? &gnormals : nullptr, m_options, bin);
+            geom->setNormalArray(norm.get());
+            storeInCache(info.cache, vertices, ps, norm);
+        }
+
+        osg::ref_ptr<osg::FloatArray> fl;
+        if (m_mapped) {
+            meta::dispatch_by_type<VecTypes>(*m_mapped, [&]<typename T>() {
+                fl = applyTriangle<Indexed, typename T::const_ptr, osg::FloatArray, false>(
+                    polygons, std::static_pointer_cast<const T>(m_mapped), m_options, bin);
+            });
+        }
+        if (fl) {
+            geom->setVertexAttribArray(DataAttrib, fl);
+            info.dataValid = true;
+        }
+
+        bin.clear();
+        ++nbin;
+    }
+    return draw;
+}
+
+osg::Drawable *VistleGeometryGenerator::handleLines(NodeInfo &info)
+{
+    vistle::Lines::const_ptr lines = vistle::Lines::as(m_geo);
+    const Index numElements = lines->getNumElements();
+    const Index numCorners = lines->getNumCorners();
+
+    auto radius = lines->radius();
+
+    info.debug << "Lines: [ #c " << numCorners << ", #e " << numElements << (radius ? " with radius" : "") << " ]";
+
+    m_options.indexedGeometry = false;
+    auto geom = new osg::Geometry();
+
+    if (info.cached) {
+        std::unique_lock<GeometryCache> guard(info.cache);
+        geom->setVertexArray(info.cache.vertices.front());
+        geom->addPrimitiveSet(info.cache.primitives.front());
+    } else {
+        const Index *el = lines->el().data();
+        const Index *cl = numCorners > 0 ? lines->cl().data() : nullptr;
+        const vistle::Scalar *x = lines->x().data();
+        const vistle::Scalar *y = lines->y().data();
+        const vistle::Scalar *z = lines->z().data();
+
+        osg::ref_ptr<osg::PrimitiveSet> primitives;
+        osg::ref_ptr<osg::Vec3Array> vertices = new osg::Vec3Array();
+        if (radius) {
+            m_options.indexedGeometry = true;
+            auto r = radius->x().data();
+            bool radiusPerElement = radius->guessMapping(m_geo) == DataBase::Element;
+
+            int quality = 2;
+            SphereGenerator gen(quality);
+
+            const unsigned MinNumSect = 3;
+            static_assert(MinNumSect >= 3, "too few sectors");
+            unsigned NumSect = MinNumSect + quality;
+            Index TriPerSection = NumSect * 2;
+            Index TriPerSphere = gen.TriPerSphere;
+            Index CoordPerSphere = gen.CoordPerSphere;
+
+            Index numEl = lines->getNumElements();
+            Index numEmptyEl = 0, numSinglePointEl = 0;
+            auto el = lines->el().data();
+            for (Index i = 0; i < numEl; ++i) {
+                const Index begin = el[i], end = el[i + 1];
+                if (end == begin) {
+                    ++numEmptyEl;
+                } else if (end == begin + 1) {
+                    ++numSinglePointEl;
+                }
+            }
+            Index numPoint = lines->getNumCoords();
+            Index numConn = lines->getNumCorners();
+            if (numEl == 0 || numEl == numEmptyEl) {
+                numPoint = 0;
+                numConn = 0;
+            } else if (numConn == 0) {
+                numConn = numPoint;
+            } else {
+                cl = lines->cl().data();
+            }
+            // we ignore connection style altogether and simplify start and end style
+            auto startStyle = lines->startStyle();
+            if (startStyle != Lines::Open) {
+                startStyle = Lines::Flat;
+            }
+            auto endStyle = lines->endStyle();
+            if (endStyle != Lines::Arrow && endStyle != Lines::Open) {
+                endStyle = Lines::Flat;
+            }
+            if (numEl == 0 || numConn == 0 || numPoint == 0) {
+                startStyle = Lines::Open;
+                endStyle = Lines::Open;
+            }
+
+            Index numCoordStart = 0, numCoordEnd = 0;
+            Index numIndStart = 0, numIndEnd = 0;
+            if (startStyle == Lines::Flat) {
+                numCoordStart = 1 + NumSect;
+                numIndStart = 3 * NumSect;
+            }
+            if (endStyle == Lines::Arrow) {
+                numCoordEnd = 3 * NumSect;
+                numIndEnd = 3 * 3 * NumSect;
+            } else if (endStyle == Lines::Flat) {
+                numCoordEnd = 1 + NumSect;
+                numIndEnd = 3 * NumSect;
+            }
+
+            const Index numSeg = numConn - (numEl - numEmptyEl);
+            const Index numVert = numSeg * 3 * TriPerSection +
+                                  (numEl - numEmptyEl - numSinglePointEl) * (numIndStart + numIndEnd) +
+                                  numSinglePointEl * 3 * TriPerSphere;
+            const Index numCoord = numVert > 0
+                                       ? (numConn - numSinglePointEl) * NumSect +
+                                             (numEl - numEmptyEl - numSinglePointEl) * (numCoordStart + numCoordEnd) +
+                                             numSinglePointEl * CoordPerSphere
+                                       : 0;
+
+            osg::ref_ptr<osg::Vec3Array> gnormals = new osg::Vec3Array(numCoord);
+            auto corners = new osg::DrawElementsUInt(osg::PrimitiveSet::TRIANGLES, numVert);
+            primitives = corners;
+            vertices->resize(numCoord);
+            vistle::DataBase::const_ptr database = vistle::DataBase::as(m_mapped);
+
+            if (database) {
+                info.multiplicity = std::make_unique<std::vector<Index>>();
+                info.multiplicity->reserve(numConn);
+            }
+            unsigned int *ti = nullptr;
+            if (numElements > 0)
+                ti = &(*corners)[0];
+
+            Index ci = 0; // coord index
+            Index ii = 0; // index index
+            for (Index i = 0; i < numEl; ++i) {
+                const Index begin = el[i], end = el[i + 1];
+                Vector3 normal, dir;
+                for (Index k = begin; k < end; ++k) {
+                    Index idx = cl ? cl[k] : k;
+                    Index nidx = (cl && k + 1 < end) ? cl[k + 1] : k + 1;
+                    Index pidx = (cl && k > 0) ? cl[k - 1] : k - 1;
+                    auto curRad = radiusPerElement ? r[i] : r[idx];
+                    Vector3 cur(x[idx], y[idx], z[idx]);
+
+                    if (end == begin + 1) {
+                        // single point element: draw a sphere
+                        gen.addSphere(cur[0], cur[1], cur[2], curRad, ci, &ti[ii], vertices, gnormals);
+                        ci += gen.CoordPerSphere;
+                        ii += 3 * gen.TriPerSphere;
+
+                        if (info.multiplicity) {
+                            info.multiplicity->push_back(gen.CoordPerSphere);
+                        }
+                        break;
                     }
 
-                    hf->dirty();
-                    hf->build();
-                    draw.push_back(hf);
+                    Vector3 next = k + 1 < end ? Vector3(x[nidx], y[nidx], z[nidx]) : cur;
+                    Vector3 l1 = next - cur;
+                    auto len1 = l1.norm(), len2 = Scalar();
+                    bool first = false, last = false;
+                    if (k == begin) {
+                        first = true;
+                        dir = l1.normalized();
+                    } else if (k + 1 == end) {
+                        last = true;
+                        // keep previous direction for final segment
+                    } else {
+                        Vector3 l2(x[idx] - x[pidx], y[idx] - y[pidx], z[idx] - z[pidx]);
+                        len2 = l2.norm();
+                        if (len2 > 100 * len1) {
+                            dir = l2.normalized();
+                        } else if (len1 > 100 * len2) {
+                            dir = l1.normalized();
+                        } else {
+                            dir = (l1.normalized() + l2.normalized()).normalized();
+                        }
+                    }
 
-                    borderWidth[0] = borderWidth[1];
+                    if (info.multiplicity) {
+                        Index ncoord = NumSect;
+                        if (first) {
+                            ncoord += numCoordStart;
+                        }
+                        if (last) {
+                            ncoord += numCoordEnd;
+                        }
+                        info.multiplicity->push_back(ncoord);
+                    }
+
+                    if (first || normal.norm() < Scalar(0.5)) {
+                        normal = dir.cross(Vector3(0, 0, 1)).normalized();
+                        if (normal.norm() < Scalar(0.5)) {
+                            // try another direction
+                            normal = dir.cross(Vector3(0, 1, 0)).normalized();
+                        }
+                    } else if (len1 > 1e-4 || len2 > 1e-4) {
+                        normal = (normal - dir.dot(normal) * dir).normalized();
+                    }
+
+                    Quaternion qrot(AngleAxis(2. * M_PI / NumSect, dir));
+                    const auto rot = qrot.toRotationMatrix();
+                    const auto rot2 = Quaternion(AngleAxis(M_PI / NumSect, dir)).toRotationMatrix();
+
+                    // start cap
+                    if (first && startStyle == Lines::Flat) {
+                        vertices->at(ci) = osg::Vec3(cur[0], cur[1], cur[2]);
+                        gnormals->at(ci) = osg::Vec3(dir[0], dir[1], dir[2]);
+                        ++ci;
+
+                        for (Index l = 0; l < NumSect; ++l) {
+                            ti[ii++] = ci - 1;
+                            ti[ii++] = ci + l;
+                            ti[ii++] = ci + (l + 1) % NumSect;
+                        }
+
+                        Vector3 rad = normal;
+                        for (Index l = 0; l < NumSect; ++l) {
+                            gnormals->at(ci) = osg::Vec3(dir[0], dir[1], dir[2]);
+                            Vector3 p = cur + curRad * rad;
+                            rad = rot * rad;
+                            vertices->at(ci) = osg::Vec3(p[0], p[1], p[2]);
+                            ++ci;
+                        }
+                    }
+
+                    // indices
+                    if (!last) {
+                        for (Index l = 0; l < NumSect; ++l) {
+                            ti[ii++] = ci + l;
+                            ti[ii++] = ci + (l + 1) % NumSect;
+                            ti[ii++] = ci + (l + 1) % NumSect + NumSect;
+                            ti[ii++] = ci + l;
+                            ti[ii++] = ci + (l + 1) % NumSect + NumSect;
+                            ti[ii++] = ci + l + NumSect;
+                        }
+                    }
+
+                    // coordinates and normals
+                    auto n = normal;
+                    for (Index l = 0; l < NumSect; ++l) {
+                        gnormals->at(ci) = osg::Vec3(n[0], n[1], n[2]);
+                        Vector3 p = cur + curRad * n;
+                        vertices->at(ci) = osg::Vec3(p[0], p[1], p[2]);
+                        n = rot * n;
+                        ++ci;
+                    }
+
+                    // end cap/arrow
+                    if (last && endStyle != Lines::Open) {
+                        if (endStyle == Lines::Arrow) {
+                            Index tipStart = ci;
+                            for (Index l = 0; l < NumSect; ++l) {
+                                vertices->at(ci) = vertices->at(ci - NumSect);
+                                gnormals->at(ci) = osg::Vec3(dir[0], dir[1], dir[2]);
+                                ++ci;
+                            }
+
+                            Scalar tipSize = 2.0;
+
+                            Vector3 n = normal;
+                            Vector3 tip = cur + tipSize * dir * curRad;
+                            for (Index l = 0; l < NumSect; ++l) {
+                                Vector3 norm = (n + dir).normalized();
+                                Vector3 p = cur + tipSize * curRad * n;
+                                n = rot * n;
+
+                                gnormals->at(ci) = osg::Vec3(norm[0], norm[1], norm[2]);
+                                vertices->at(ci) = osg::Vec3(p[0], p[1], p[2]);
+                                ++ci;
+                            }
+
+                            n = rot2 * normal;
+                            for (Index l = 0; l < NumSect; ++l) {
+                                Vector3 norm = (n + dir).normalized();
+                                n = rot * n;
+
+                                gnormals->at(ci) = osg::Vec3(norm[0], norm[1], norm[2]);
+                                vertices->at(ci) = osg::Vec3(tip[0], tip[1], tip[2]);
+                                ++ci;
+                            }
+
+                            for (Index l = 0; l < NumSect; ++l) {
+                                ti[ii++] = tipStart + l;
+                                ti[ii++] = tipStart + (l + 1) % NumSect;
+                                ti[ii++] = tipStart + NumSect + (l + 1) % NumSect;
+
+                                ti[ii++] = tipStart + NumSect + (l + 1) % NumSect;
+                                ti[ii++] = tipStart + NumSect + l;
+                                ti[ii++] = tipStart + l;
+
+                                ti[ii++] = tipStart + NumSect + l;
+                                ti[ii++] = tipStart + NumSect + (l + 1) % NumSect;
+                                ti[ii++] = tipStart + 2 * NumSect + l;
+                            }
+                        } else if (endStyle == Lines::Flat) {
+                            for (Index l = 0; l < NumSect; ++l) {
+                                vertices->at(ci) = vertices->at(ci - NumSect);
+                                gnormals->at(ci) = osg::Vec3(dir[0], dir[1], dir[2]);
+                                ++ci;
+                            }
+
+                            vertices->at(ci) = osg::Vec3(cur[0], cur[1], cur[2]);
+                            gnormals->at(ci) = osg::Vec3(dir[0], dir[1], dir[2]);
+                            for (Index l = 0; l < NumSect; ++l) {
+                                ti[ii++] = ci - NumSect + l;
+                                ti[ii++] = ci - NumSect + (l + 1) % NumSect;
+                                ti[ii++] = ci;
+                            }
+                            ++ci;
+                        }
+                    }
                 }
-
-                borderWidth[2] = borderWidth[3];
             }
-        }
-        m_options.indexedGeometry = false;
-        break;
-    }
-#endif
+            assert(ci == numCoord);
+            assert(ii == numVert);
+            assert(!info.multiplicity || info.multiplicity->size() == numConn);
 
-    case vistle::Object::TRIANGLES: {
-        vistle::Triangles::const_ptr triangles = vistle::Triangles::as(m_geo);
+            geom->setNormalArray(gnormals);
+            geom->setNormalBinding(osg::Geometry::BIND_PER_VERTEX);
 
-        const Index numCorners = triangles->getNumCorners();
-        const Index numVertices = triangles->getNumVertices();
-        if (numCorners == 0) {
-            m_options.indexedGeometry = false;
-        }
-        if (triangles->ghost().size() > 0)
-            ghost = triangles->ghost().data();
-
-        debug << "Triangles: [ #c " << numCorners << ", #v " << numVertices
-              << ", indexed=" << (m_options.indexedGeometry ? "t" : "f") << " ]";
-
-        osg::ref_ptr<osg::Vec3Array> gnormals;
-        if (!cached && !normals)
-            gnormals = computeNormals<vistle::Triangles>(triangles, m_options);
-
-        auto bins = binPrimitives<vistle::Triangles>(triangles, numPrimitives);
-        debug << " #bins: " << bins.size();
-
-        unsigned nbin = 0;
-        for (auto bin: bins) {
-            auto geom = new osg::Geometry();
-            draw.push_back(geom);
-
-            if (cached) {
-                std::unique_lock<GeometryCache> guard(cache);
-                geom->setVertexArray(cache.vertices[nbin]);
-                geom->addPrimitiveSet(cache.primitives[nbin]);
-                geom->setNormalArray(cache.normals[nbin]);
-            } else {
-                osg::ref_ptr<osg::Vec3Array> vertices =
-                    applyTriangle<Triangles, Triangles::const_ptr, osg::Vec3Array, false>(triangles, triangles,
-                                                                                          m_options, bin);
-                geom->setVertexArray(vertices);
-                cache.vertices.push_back(vertices);
-
-                auto ps = buildTrianglesFromTriangles(bin, m_options, ghost);
-                geom->addPrimitiveSet(ps);
-                cache.primitives.push_back(ps);
-
-                osg::ref_ptr<osg::Vec3Array> norm = applyTriangle<Triangles, Normals::const_ptr, osg::Vec3Array, true>(
-                    triangles, normals, m_options, bin);
-                if (!norm)
-                    norm = applyTriangle<Triangles, osg::Vec3Array *, osg::Vec3Array, false>(triangles, gnormals.get(),
-                                                                                             m_options, bin);
-                geom->setNormalArray(norm.get());
-                cache.normals.push_back(norm);
-            }
-            osg::ref_ptr<osg::FloatArray> fl;
-            auto tc = applyTriangle<Triangles, vistle::Texture1D::const_ptr, osg::FloatArray, false>(triangles, tex,
-                                                                                                     m_options, bin);
-            if (tc) {
-                geom->setTexCoordArray(TfTexUnit, tc);
-                textureValid = true;
-            } else if (sdata) {
-                fl = applyTriangle<Triangles, vistle::Vec<Scalar>::const_ptr, osg::FloatArray, false>(triangles, sdata,
-                                                                                                      m_options, bin);
-            } else if (vdata) {
-                fl = applyTriangle<Triangles, vistle::Vec<Scalar, 3>::const_ptr, osg::FloatArray, false>(
-                    triangles, vdata, m_options, bin);
-            } else if (idata) {
-                fl = applyTriangle<Triangles, vistle::Vec<Index>::const_ptr, osg::FloatArray, false>(triangles, idata,
-                                                                                                     m_options, bin);
-            } else if (bdata) {
-                fl = applyTriangle<Triangles, vistle::Vec<Byte>::const_ptr, osg::FloatArray, false>(triangles, bdata,
-                                                                                                    m_options, bin);
-            }
-            if (fl) {
-                geom->setVertexAttribArray(DataAttrib, fl);
-                dataValid = true;
-            }
-
-            bin.clear();
-            ++nbin;
-        }
-
-        break;
-    }
-
-    case vistle::Object::QUADS: {
-        vistle::Quads::const_ptr quads = vistle::Quads::as(m_geo);
-
-        const Index numCorners = quads->getNumCorners();
-        const Index numVertices = quads->getNumVertices();
-        if (numCorners == 0) {
-            m_options.indexedGeometry = false;
-        }
-        if (quads->ghost().size() > 0)
-            ghost = quads->ghost().data();
-
-        debug << "Quads: [ #c " << numCorners << ", #v " << numVertices
-              << ", indexed=" << (m_options.indexedGeometry ? "t" : "f") << " ]";
-
-        osg::ref_ptr<osg::Vec3Array> gnormals;
-        if (!cached && !normals)
-            gnormals = computeNormals<vistle::Quads>(quads, m_options);
-
-        auto bins = binPrimitives<vistle::Quads>(quads, numPrimitives);
-        debug << " #bins: " << bins.size();
-
-        unsigned nbin = 0;
-        for (auto bin: bins) {
-            auto geom = new osg::Geometry();
-            draw.push_back(geom);
-
-            if (cached) {
-                std::unique_lock<GeometryCache> guard(cache);
-                geom->setVertexArray(cache.vertices[nbin]);
-                geom->addPrimitiveSet(cache.primitives[nbin]);
-                geom->setNormalArray(cache.normals[nbin]);
-            } else {
-                osg::ref_ptr<osg::Vec3Array> vertices =
-                    applyTriangle<Quads, Quads::const_ptr, osg::Vec3Array, false>(quads, quads, m_options, bin);
-                geom->setVertexArray(vertices);
-                cache.vertices.push_back(vertices);
-
-                auto ps = buildTrianglesFromQuads(bin, m_options, ghost);
-                geom->addPrimitiveSet(ps);
-                cache.primitives.push_back(ps);
-
-                osg::ref_ptr<osg::Vec3Array> norm =
-                    applyTriangle<Quads, Normals::const_ptr, osg::Vec3Array, true>(quads, normals, m_options, bin);
-                if (!norm)
-                    norm = applyTriangle<Quads, osg::Vec3Array *, osg::Vec3Array, false>(quads, gnormals.get(),
-                                                                                         m_options, bin);
-                geom->setNormalArray(norm.get());
-                cache.normals.push_back(norm);
-            }
-
-            osg::ref_ptr<osg::FloatArray> fl;
-            auto tc =
-                applyTriangle<Quads, vistle::Texture1D::const_ptr, osg::FloatArray, false>(quads, tex, m_options, bin);
-            if (tc) {
-                geom->setTexCoordArray(TfTexUnit, tc);
-                textureValid = true;
-            } else if (sdata) {
-                fl = applyTriangle<Quads, vistle::Vec<Scalar>::const_ptr, osg::FloatArray, false>(quads, sdata,
-                                                                                                  m_options, bin);
-            } else if (vdata) {
-                fl = applyTriangle<Quads, vistle::Vec<Scalar, 3>::const_ptr, osg::FloatArray, false>(quads, vdata,
-                                                                                                     m_options, bin);
-            } else if (idata) {
-                fl = applyTriangle<Quads, vistle::Vec<Index>::const_ptr, osg::FloatArray, false>(quads, idata,
-                                                                                                 m_options, bin);
-            }
-            if (fl) {
-                geom->setVertexAttribArray(DataAttrib, fl);
-                dataValid = true;
-            }
-
-            bin.clear();
-            ++nbin;
-        }
-
-        break;
-    }
-
-    case vistle::Object::POLYGONS: {
-        vistle::Polygons::const_ptr polygons = vistle::Polygons::as(m_geo);
-
-        const Index numElements = polygons->getNumElements();
-        const Index numCorners = polygons->getNumCorners();
-        const Index numVertices = polygons->getNumVertices();
-        if (numCorners == 0) {
-            m_options.indexedGeometry = false;
-        }
-        if (polygons->ghost().size() > 0)
-            ghost = polygons->ghost().data();
-
-        debug << "Polygons: [ #c " << numCorners << ", #e " << numElements << ", #v " << numVertices
-              << ", indexed=" << (m_options.indexedGeometry ? "t" : "f") << " ]";
-
-        const Index *el = &polygons->el()[0];
-
-        osg::ref_ptr<osg::Vec3Array> gnormals;
-        if (!cached && !normals)
-            gnormals = computeNormals<vistle::Indexed>(polygons, m_options);
-
-        auto bins = binPrimitives<vistle::Indexed>(polygons, numPrimitives);
-        debug << " #bins: " << bins.size();
-
-        unsigned nbin = 0;
-        for (auto bin: bins) {
-            auto geom = new osg::Geometry();
-            draw.push_back(geom);
-
-            if (cached) {
-                std::unique_lock<GeometryCache> guard(cache);
-                geom->setVertexArray(cache.vertices[nbin]);
-                geom->addPrimitiveSet(cache.primitives[nbin]);
-                geom->setNormalArray(cache.normals[nbin]);
-            } else {
-                osg::ref_ptr<osg::Vec3Array> vertices =
-                    applyTriangle<Indexed, Polygons::const_ptr, osg::Vec3Array, false>(polygons, polygons, m_options,
-                                                                                       bin);
-                geom->setVertexArray(vertices);
-                cache.vertices.push_back(vertices);
-
-                auto ps = buildTriangles(bin, el, m_options, ghost);
-                geom->addPrimitiveSet(ps);
-                cache.primitives.push_back(ps);
-
-                osg::ref_ptr<osg::Vec3Array> norm =
-                    applyTriangle<Indexed, Normals::const_ptr, osg::Vec3Array, true>(polygons, normals, m_options, bin);
-                if (!norm)
-                    norm = applyTriangle<Indexed, osg::Vec3Array *, osg::Vec3Array, false>(polygons, gnormals.get(),
-                                                                                           m_options, bin);
-                geom->setNormalArray(norm.get());
-                cache.normals.push_back(norm);
-            }
-
-            osg::ref_ptr<osg::FloatArray> fl;
-            auto tc = applyTriangle<Indexed, vistle::Texture1D::const_ptr, osg::FloatArray, false>(polygons, tex,
-                                                                                                   m_options, bin);
-            if (tc) {
-                geom->setTexCoordArray(TfTexUnit, tc);
-                textureValid = true;
-            } else if (sdata) {
-                fl = applyTriangle<Indexed, vistle::Vec<Scalar>::const_ptr, osg::FloatArray, false>(polygons, sdata,
-                                                                                                    m_options, bin);
-            } else if (vdata) {
-                fl = applyTriangle<Indexed, vistle::Vec<Scalar, 3>::const_ptr, osg::FloatArray, false>(polygons, vdata,
-                                                                                                       m_options, bin);
-            } else if (idata) {
-                fl = applyTriangle<Indexed, vistle::Vec<Index>::const_ptr, osg::FloatArray, false>(polygons, idata,
-                                                                                                   m_options, bin);
-            }
-            if (fl) {
-                geom->setVertexAttribArray(DataAttrib, fl);
-                dataValid = true;
-            }
-
-            bin.clear();
-            ++nbin;
-        }
-
-        break;
-    }
-
-    case vistle::Object::LINES: {
-        m_options.indexedGeometry = false;
-
-        vistle::Lines::const_ptr lines = vistle::Lines::as(m_geo);
-        const Index numElements = lines->getNumElements();
-        const Index numCorners = lines->getNumCorners();
-
-        debug << "Lines: [ #c " << numCorners << ", #e " << numElements << " ]";
-
-        auto geom = new osg::Geometry();
-        draw.push_back(geom);
-
-        if (cached) {
-            std::unique_lock<GeometryCache> guard(cache);
-            geom->setVertexArray(cache.vertices.front());
-            geom->addPrimitiveSet(cache.primitives.front());
         } else {
-            const Index *el = &lines->el()[0];
-            const Index *cl = numCorners > 0 ? &lines->cl()[0] : nullptr;
-            const vistle::Scalar *x = &lines->x()[0];
-            const vistle::Scalar *y = &lines->y()[0];
-            const vistle::Scalar *z = &lines->z()[0];
-
-            osg::ref_ptr<osg::DrawArrayLengths> primitives = new osg::DrawArrayLengths(osg::PrimitiveSet::LINE_STRIP);
-
-            osg::ref_ptr<osg::Vec3Array> vertices = new osg::Vec3Array();
+            auto strips = new osg::DrawArrayLengths(osg::PrimitiveSet::LINE_STRIP);
+            primitives = strips;
 
             for (Index index = 0; index < numElements; index++) {
                 Index start = el[index];
                 Index end = el[index + 1];
                 Index num = end - start;
 
-                primitives->push_back(num);
+                strips->push_back(num);
 
                 for (Index n = 0; n < num; n++) {
                     Index v = start + n;
@@ -1428,12 +1771,15 @@ osg::Geode *VistleGeometryGenerator::operator()(osg::ref_ptr<osg::StateSet> defa
                     vertices->push_back(osg::Vec3(x[v], y[v], z[v]));
                 }
             }
-            geom->setVertexArray(vertices.get());
-            cache.vertices.push_back(vertices);
-
-            geom->addPrimitiveSet(primitives.get());
-            cache.primitives.push_back(primitives);
+            info.lighted = false;
+            info.state->setAttributeAndModes(new osg::LineWidth(2.f), osg::StateAttribute::ON);
         }
+
+        geom->setVertexArray(vertices.get());
+        info.cache.vertices.push_back(vertices);
+
+        geom->addPrimitiveSet(primitives.get());
+        info.cache.primitives.push_back(primitives);
 
         if (m_ro->hasSolidColor) {
             const auto &c = m_ro->solidColor;
@@ -1442,26 +1788,76 @@ osg::Geode *VistleGeometryGenerator::operator()(osg::ref_ptr<osg::StateSet> defa
             colArray->setBinding(osg::Array::BIND_OVERALL);
             geom->setColorArray(colArray);
         }
-
-        lighted = false;
-        state->setAttributeAndModes(new osg::LineWidth(2.f), osg::StateAttribute::ON);
-
-        break;
     }
+    return geom;
+}
 
-    default:
-        assert(isSupported(m_geo->getType()) == false);
-        break;
+void VistleGeometryGenerator::applyColorMap(NodeInfo &info)
+{
+    auto &colormap = info.colormap;
+    auto &state = info.state;
+
+    if (info.dataValid) {
+        info.state->setTextureAttributeAndModes(TfTexUnit, colormap->texture, osg::StateAttribute::ON);
     }
-
-    if (m_cache && !cached) {
-        m_cache->storeAndUnlock(cacheEntry, cache);
+    std::lock_guard<std::mutex> guard(s_coverMutex);
+    if (info.haveSpheres) {
+        bool correctDepth = true;
+        if (m_geo && m_geo->hasAttribute(attribute::ApproximateDepth)) {
+            correctDepth = m_geo->getAttribute(attribute::ApproximateDepth) != "true";
+        }
+        if (correctDepth && colormap->shaderSpheresCorrectDepth)
+            colormap->shaderSpheresCorrectDepth->apply(state);
+        else if (colormap->shaderSpheres)
+            colormap->shaderSpheres->apply(state);
+    } else if (vistle::LayerGrid::as(m_geo)) {
+        if (colormap->shaderHeightMap)
+            colormap->shaderHeightMap->apply(state);
+    } else if (info.lighted) {
+        if (colormap->shader)
+            colormap->shader->apply(state);
+    } else {
+        if (colormap->shaderUnlit)
+            colormap->shaderUnlit->apply(state);
     }
+}
 
-    // set shader parameters
+osg::Geode *makeGeode(const std::string &nodename, const std::vector<osg::ref_ptr<osg::Drawable>> &draw,
+                      osg::StateSet *state, bool buildKdTree)
+{
+    osg::Geode *geode = new osg::Geode();
+    geode->setName(nodename);
+    int count = 0;
+    for (auto d: draw) {
+        if (!d.get())
+            continue;
+        std::string name = nodename + ".draw";
+        if (draw.size() > 1)
+            name += std::to_string(count);
+        d->setName(name);
+
+        opencover::cover->setRenderStrategy(d.get());
+
+#if (OSG_VERSION_GREATER_OR_EQUAL(3, 4, 0))
+        if (buildKdTree) {
+            if (auto geom = d->asGeometry()) {
+                auto builder = new osg::KdTreeBuilder;
+                builder->apply(*geom);
+            }
+        }
+#endif
+
+        geode->setStateSet(state);
+        geode->addDrawable(d);
+        ++count;
+    }
+    return geode;
+}
+
+std::map<std::string, std::string> setShaderParameters(const std::string &shadername, const std::string &shaderparams,
+                                                       std::stringstream &debug)
+{
     std::map<std::string, std::string> parammap;
-    std::string shadername = m_geo->getAttribute(attribute::Shader);
-    std::string shaderparams = m_geo->getAttribute(attribute::ShaderParams);
     // format has to be '"key=value" "key=value1 value2"'
     bool escaped = false;
     std::string::size_type keyvaluestart = std::string::npos;
@@ -1491,167 +1887,123 @@ osg::Geode *VistleGeometryGenerator::operator()(osg::ref_ptr<osg::StateSet> defa
         }
         escaped = false;
     }
+    return parammap;
+}
 
-    vistle::Coords::const_ptr coords = vistle::Coords::as(m_geo);
-    vistle::Indexed::const_ptr indexed = vistle::Indexed::as(m_geo);
-    vistle::Triangles::const_ptr triangles = vistle::Triangles::as(m_geo);
-    vistle::Quads::const_ptr quads = vistle::Quads::as(m_geo);
-    vistle::Polygons::const_ptr polygons = vistle::Polygons::as(m_geo);
-    vistle::LayerGrid::const_ptr lg = vistle::LayerGrid::as(m_geo);
+osg::Geode *VistleGeometryGenerator::makeNode()
+{
+    if (m_ro)
+        m_ro->updateBounds();
 
-    state->setMode(GL_CULL_FACE, osg::StateAttribute::OFF);
-    state->setMode(GL_LIGHTING, lighted ? osg::StateAttribute::ON : osg::StateAttribute::OFF);
+    if (!m_geo)
+        return nullptr;
 
-#ifdef COVER_PLUGIN
-    if (lg) {
-    } else
-#endif
-        if (coords) {
-        osg::Geometry *geom = nullptr;
-        if (!draw.empty())
-            geom = draw[0]->asGeometry();
-        if (tex) {
-            osg::ref_ptr<osg::FloatArray> tc;
-            if (!triangles && !polygons && !quads) {
-                tc = buildArray<vistle::Texture1D>(tex, coords, debug, m_options);
-                if (tc && !tc->empty() && geom) {
-                    geom->setTexCoordArray(TfTexUnit, tc);
-                    textureValid = true;
-                }
-            }
-            if (tc || (tex && triangles) || (tex && polygons) || (tex && quads)) {
-                osg::ref_ptr<osg::Texture1D> osgTex = new osg::Texture1D;
-                osgTex->setName(nodename + ".tex");
-                osgTex->setDataVariance(osg::Object::DYNAMIC);
-                osgTex->setResizeNonPowerOfTwoHint(false);
 
-                osg::ref_ptr<osg::Image> image = new osg::Image();
-                image->setName(nodename + ".img");
-                image->setImage(tex->getWidth(), 1, 1, GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE,
-                                const_cast<unsigned char *>(&tex->pixels()[0]), osg::Image::NO_DELETE);
-                osgTex->setImage(image);
+    auto info = gatherNodeInfo();
+    ResultCache<GeometryCache>::Entry *cacheEntry = nullptr;
+    if (m_cache) {
+        cacheEntry = m_cache->getOrLock(m_geo->getName(), info.cache);
+        if (!cacheEntry)
+            info.cached = true;
+        if (info.cached)
+            info.debug << "cached ";
+    }
 
-                state->setTextureAttributeAndModes(TfTexUnit, osgTex, osg::StateAttribute::ON);
-                osgTex->setFilter(osg::Texture1D::MIN_FILTER, osg::Texture1D::NEAREST);
-                osgTex->setFilter(osg::Texture1D::MAG_FILTER, osg::Texture1D::NEAREST);
-#if 0
-               osg::TexEnv * texEnv = new osg::TexEnv();
-               texEnv->setMode(osg::TexEnv::MODULATE);
-               state->setTextureAttributeAndModes(TfTexUnit, texEnv);
-#endif
-            }
-        } else if (triangles || polygons || quads) {
-            // objects split and mapped data already applied accordingly
-        } else if (vistle::Vec<Scalar>::const_ptr data = vistle::Vec<Scalar>::as(m_mapped)) {
-            osg::ref_ptr<osg::FloatArray> fl = buildArray<vistle::Vec<Scalar>>(data, coords, debug, m_options);
-            if (fl && !fl->empty() && geom) {
-                //std::cerr << "VistleGeometryGenerator: setting VertexAttribArray for Vec<Scalar> of size " << fl->size() << std::endl;
+    std::vector<osg::ref_ptr<osg::Drawable>> draw;
+
+    switch (m_geo->getType()) {
+    case vistle::Object::PLACEHOLDER: {
+        vistle::PlaceHolder::const_ptr ph = vistle::PlaceHolder::as(m_geo);
+        info.debug << "Placeholder [" << ph->originalName() << "]";
+        if (isSupported(ph->originalType())) {
+            info.nodename = ph->originalName();
+        }
+        break;
+    }
+    case vistle::Object::POINTS: {
+        draw.push_back(handlePoints(info));
+        break;
+    }
+    case vistle::Object::LAYERGRID: {
+        auto lg = handleLayerGrid(info);
+        draw.insert(draw.end(), lg.begin(), lg.end());
+        break;
+    }
+
+    case vistle::Object::TRIANGLES: {
+        auto tri = (handleTriangles(info));
+        draw.insert(draw.end(), tri.begin(), tri.end());
+        break;
+    }
+
+    case vistle::Object::QUADS: {
+        auto quads = handleQuads(info);
+        draw.insert(draw.end(), quads.begin(), quads.end());
+
+        break;
+    }
+
+    case vistle::Object::POLYGONS: {
+        auto polys = handlePolygons(info);
+        draw.insert(draw.end(), polys.begin(), polys.end());
+
+        break;
+    }
+
+    case vistle::Object::LINES: {
+        draw.push_back(handleLines(info));
+        break;
+    }
+
+    default:
+        assert(isSupported(m_geo->getType()) == false);
+        break;
+    }
+
+    if (m_cache && !info.cached) {
+        m_cache->storeAndUnlock(cacheEntry, info.cache);
+    }
+
+
+    info.state->setMode(GL_CULL_FACE, osg::StateAttribute::OFF);
+    info.state->setMode(GL_LIGHTING, info.lighted ? osg::StateAttribute::ON : osg::StateAttribute::OFF);
+
+
+    if (Coords::const_ptr coords = Coords::as(m_geo); coords && m_mapped && !info.dataValid && !draw.empty()) {
+        if (auto geom = draw[0]->asGeometry()) {
+            osg::ref_ptr<osg::FloatArray> fl;
+            meta::dispatch_by_type<VecTypes>(*m_mapped, [&]<typename T>() {
+                fl = buildArray<T>(std::static_pointer_cast<const T>(m_mapped), coords, info.debug, m_options,
+                                   info.multiplicity.get());
+            });
+            if (fl && !fl->empty()) {
+                //std::cerr << "VistleGeometryGenerator: setting VertexAttribArray for " << typeid(T).name() << " of size " << fl->size() << std::endl;
                 geom->setVertexAttribArray(DataAttrib, fl, osg::Array::BIND_PER_VERTEX);
-                dataValid = true;
-            }
-        } else if (vistle::Vec<Scalar, 3>::const_ptr data = vistle::Vec<Scalar, 3>::as(m_mapped)) {
-            osg::ref_ptr<osg::FloatArray> fl = buildArray<vistle::Vec<Scalar, 3>>(data, coords, debug, m_options);
-            if (fl && !fl->empty() && geom) {
-                //std::cerr << "VistleGeometryGenerator: setting VertexAttribArray for Vec<Scalar,3> of size " << fl->size() << std::endl;
-                geom->setVertexAttribArray(DataAttrib, fl, osg::Array::BIND_PER_VERTEX);
-                dataValid = true;
-            }
-        } else if (vistle::Vec<Index>::const_ptr data = vistle::Vec<Index>::as(m_mapped)) {
-            osg::ref_ptr<osg::FloatArray> fl = buildArray<vistle::Vec<Index>>(data, coords, debug, m_options);
-            if (fl && !fl->empty() && geom) {
-                //std::cerr << "VistleGeometryGenerator: setting VertexAttribArray for Vec<Index> of size " << fl->size() << std::endl;
-                geom->setVertexAttribArray(DataAttrib, fl, osg::Array::BIND_PER_VERTEX);
-                dataValid = true;
-            }
-        } else if (vistle::Vec<Byte>::const_ptr data = vistle::Vec<Byte>::as(m_mapped)) {
-            osg::ref_ptr<osg::FloatArray> fl = buildArray<vistle::Vec<Byte>>(data, coords, debug, m_options);
-            if (fl && !fl->empty() && geom) {
-                //std::cerr << "VistleGeometryGenerator: setting VertexAttribArray for Vec<Byte> of size " << fl->size() << std::endl;
-                geom->setVertexAttribArray(DataAttrib, fl, osg::Array::BIND_PER_VERTEX);
-                dataValid = true;
+                info.dataValid = true;
             }
         }
     }
 
-#ifdef COVER_PLUGIN
-    if (colormap) {
-        if (!textureValid && dataValid) {
-            state->setTextureAttributeAndModes(TfTexUnit, colormap->texture, osg::StateAttribute::ON);
-        }
-        s_coverMutex.lock();
-        if (haveSpheres) {
-            if (correctDepth && colormap->shaderSpheresCorrectDepth)
-                colormap->shaderSpheresCorrectDepth->apply(state);
-            else if (colormap->shaderSpheres)
-                colormap->shaderSpheres->apply(state);
-        } else if (lg) {
-            if (colormap->shaderHeightMap)
-                colormap->shaderHeightMap->apply(state);
-        } else if (lighted) {
-            if (colormap->shader)
-                colormap->shader->apply(state);
-        } else {
-            if (colormap->shaderUnlit)
-                colormap->shaderUnlit->apply(state);
-        }
-        s_coverMutex.unlock();
-    } else if (!shadername.empty()) {
-        s_coverMutex.lock();
+    if (info.colormap) {
+        applyColorMap(info);
+    } else if (auto shadername = m_geo->getAttribute(attribute::Shader); !shadername.empty()) {
+        auto parammap = setShaderParameters(shadername, m_geo->getAttribute(attribute::ShaderParams), info.debug);
+        std::lock_guard<std::mutex> guard(s_coverMutex);
         if (opencover::coVRShader *shader = opencover::coVRShaderList::instance()->get(shadername, &parammap)) {
-            shader->apply(state);
+            shader->apply(info.state);
         }
-        s_coverMutex.unlock();
     }
 
-    state->addUniform(new osg::Uniform("dataValid", dataValid));
-    state->addUniform(new osg::Uniform("textureValid", textureValid));
-#else
-    (void)dataValid;
-    (void)textureValid;
-#endif
+    info.state->addUniform(new osg::Uniform("dataValid", info.dataValid));
 
-    int count = 0;
-    for (auto d: draw) {
-        if (!d.get())
-            continue;
-        std::string name = nodename + ".draw";
-        if (draw.size() > 1)
-            name += std::to_string(count);
-        d->setName(name);
+    info.debug << ", colormap: " << (info.colormap ? info.colormap->species : "NO")
+               << ", dataValid: " << (info.dataValid ? "true" : "false");
 
-#ifdef COVER_PLUGIN
-        opencover::cover->setRenderStrategy(d.get());
 
-#ifdef BUILD_KDTREES
-#if (OSG_VERSION_GREATER_OR_EQUAL(3, 4, 0))
-        if (auto geom = d->asGeometry()) {
-            osg::ref_ptr<osg::KdTreeBuilder> builder;
-            std::unique_lock<std::mutex> guard(kdTreeMutex);
-            if (kdTreeBuilders.empty()) {
-                guard.unlock();
-                builder = new osg::KdTreeBuilder;
-            } else {
-                builder = kdTreeBuilders.back();
-                kdTreeBuilders.pop_back();
-                guard.unlock();
-            }
-            builder->apply(*geom);
-            guard.lock();
-            kdTreeBuilders.push_back(builder);
-        }
-#endif
-#endif
-
-#endif
-
-        geode->setStateSet(state.get());
-        geode->addDrawable(d);
-        ++count;
+    if (opencover::cover->debugLevel(2)) {
+        std::cerr << "VistleGeometryGenerator: " << info.debug.str() << std::endl;
     }
-
-    std::cerr << debug.str() << std::endl;
-
-    return geode;
+    return makeGeode(info.nodename, draw, info.state.get(), m_options.buildKdTree);
 }
 
 OsgColorMap::OsgColorMap(bool withData): texture(new osg::Texture1D), image(new osg::Image)
@@ -1677,7 +2029,6 @@ OsgColorMap::OsgColorMap(bool withData): texture(new osg::Texture1D), image(new 
 
     texture->setImage(image);
 
-#ifdef COVER_PLUGIN
     //s_coverMutex.lock();
     auto parammap = get_shader_parameters();
 
@@ -1698,7 +2049,6 @@ OsgColorMap::OsgColorMap(bool withData): texture(new osg::Texture1D), image(new 
         s->setBoolUniform("blendWithMaterial", blendWithMaterial);
     }
     //s_coverMutex.unlock();
-#endif
 }
 
 OsgColorMap::OsgColorMap(): OsgColorMap(true)
@@ -1706,6 +2056,7 @@ OsgColorMap::OsgColorMap(): OsgColorMap(true)
 
 void OsgColorMap::setName(const std::string &species)
 {
+    this->species = species;
     texture->setName("Colormap texture: species=" + species);
     image->setName("Colormap image: species=" + species);
 }
@@ -1714,20 +2065,17 @@ void OsgColorMap::setRange(float min, float max)
 {
     rangeMin = min;
     rangeMax = max;
-#ifdef COVER_PLUGIN
     for (auto s: allShaders) {
         if (s) {
             s->setFloatUniform("rangeMin", min);
             s->setFloatUniform("rangeMax", max);
         }
     }
-#endif
 }
 
 void OsgColorMap::setBlendWithMaterial(bool enable)
 {
     blendWithMaterial = enable;
-#ifdef COVER_PLUGIN
     for (auto s: allShaders) {
         if (s) {
             if (s) {
@@ -1735,5 +2083,4 @@ void OsgColorMap::setBlendWithMaterial(bool enable)
             }
         }
     }
-#endif
 }

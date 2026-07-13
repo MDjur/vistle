@@ -5,7 +5,6 @@
 
 #include <sstream>
 #include <iostream>
-#include <iomanip>
 #include <algorithm>
 #include <deque>
 #include <mutex>
@@ -26,6 +25,7 @@
 #include <vistle/util/threadname.h>
 #include <vistle/util/affinity.h>
 #include <vistle/util/profile.h>
+#include <vistle/util/directory.h>
 #include <vistle/config/config.h>
 #include <vistle/core/object.h>
 #include <vistle/core/empty.h>
@@ -65,7 +65,7 @@
 
 #define CERR std::cerr << m_name << "_" << id() << " [" << rank() << "/" << size() << "] "
 
-namespace interprocess = ::boost::interprocess;
+#define PROF_CTX(s) (std::to_string(m_id) + ":" + m_name + ": " + s).c_str()
 
 namespace bigmpi {
 
@@ -185,8 +185,29 @@ double getRealTime(Object::const_ptr obj)
     return ret;
 }
 
-bool Module::setup(const std::string &shmname, int moduleID, const std::string &cluster, int rank)
+bool Module::setup(const std::string &shmname, const std::string &classname, std::string modulename, int moduleID,
+                   const std::string &cluster, int rank)
 {
+    const char *env = getenv("VISTLE_STARTUP_DELAY");
+    if (env && env[0]) {
+        const std::string delay = env;
+        int delaySec = atoi(delay.c_str());
+        auto fn = modulename.find_last_of("/");
+        if (fn != std::string::npos)
+            modulename = modulename.substr(fn + 1);
+        if (delaySec > 0 || delay == classname || delay == modulename) {
+            if (delaySec <= 0)
+                delaySec = 20;
+            std::cerr << classname << " / " << modulename << " (id " << moduleID << "): sleeping for " << delaySec
+                      << "s" << std::endl;
+#ifndef _WIN32
+            std::cerr << "   attach debugger to PID " << getpid() << std::endl;
+#endif
+            sleep(delaySec);
+            std::cerr << "   continuing..." << std::endl;
+        }
+    }
+
 #ifndef MODULE_THREAD
     if (!Shm::isAttached()) {
         bool perRank = shmPerRank();
@@ -238,6 +259,7 @@ Module::Module(const std::string &moduleName, const int moduleId, mpi::communica
     m_size = m_comm.size();
     m_rank = m_comm.rank();
     m_configAccess = std::make_unique<config::Access>(vistle::hostname(), vistle::clustername(), m_rank);
+    m_configAccess->setPrefix(Directory().prefix());
     ParameterManager::setConfig(m_configAccess.get());
     m_configFile = m_configAccess->file("module/" + name());
 
@@ -270,15 +292,7 @@ Module::Module(const std::string &moduleName, const int moduleId, mpi::communica
               << hostname() << ":" << get_process_handle() << std::endl;
 #endif
 
-    auto cm = addIntParameter("_cache_mode", "input object caching", ObjectCache::CacheByName, Parameter::Choice);
-    V_ENUM_SET_CHOICES_SCOPE(cm, CacheMode, ObjectCache);
-    addIntParameter("_prioritize_visible", "prioritize currently visible timestep", m_prioritizeVisible,
-                    Parameter::Boolean);
-
-    auto validate = addIntParameter("_validate_objects", "validate data objects before sending to port",
-                                    m_validateObjects, Parameter::Choice);
-    V_ENUM_SET_CHOICES(validate, ObjectValidation);
-
+    setCurrentParameterGroup("System");
     auto openmp_threads = addIntParameter("_openmp_threads", "number of OpenMP threads (0: system default)", 0);
     setParameterRange<Integer>(openmp_threads, 0, 4096);
     addIntParameter("_benchmark", "show timing information", m_benchmark ? 1 : 0, Parameter::Boolean);
@@ -297,6 +311,35 @@ Module::Module(const std::string &moduleName, const int moduleId, mpi::communica
     }
     mpi::broadcast(m_commShmGroup, leaderSubRank, 0);
     mpi::all_gather(m_comm, leaderSubRank, m_shmLeadersSubrank);
+    setCurrentParameterGroup("");
+}
+
+void Module::addInputParameters()
+{
+    if (m_inputParametersAdded)
+        return;
+    m_inputParametersAdded = true;
+
+    setCurrentParameterGroup("System");
+    auto cm = addIntParameter("_cache_mode", "input object caching", ObjectCache::CacheByName, Parameter::Choice);
+    V_ENUM_SET_CHOICES_SCOPE(cm, CacheMode, ObjectCache);
+    setCurrentParameterGroup("");
+}
+
+void Module::addOutputParameters()
+{
+    if (m_outputParametersAdded)
+        return;
+    m_outputParametersAdded = true;
+
+    setCurrentParameterGroup("System");
+    addIntParameter("_prioritize_visible", "prioritize currently visible timestep", m_prioritizeVisible,
+                    Parameter::Boolean);
+
+    auto validate = addIntParameter("_validate_objects", "validate data objects before sending to port",
+                                    m_validateObjects, Parameter::Choice);
+    V_ENUM_SET_CHOICES(validate, ObjectValidation);
+    setCurrentParameterGroup("");
 }
 
 config::Access *Module::configAccess() const
@@ -477,6 +520,8 @@ bool Module::havePort(const std::string &name)
 
 Port *Module::createInputPort(const std::string &name, const std::string &description, const int flags)
 {
+    addInputParameters();
+
     assert(!havePort(name));
     if (havePort(name)) {
         CERR << "createInputPort: already have port/parameter with name " << name << std::endl;
@@ -498,6 +543,8 @@ Port *Module::createInputPort(const std::string &name, const std::string &descri
 
 Port *Module::createOutputPort(const std::string &name, const std::string &description, const int flags)
 {
+    addOutputParameters();
+
     assert(!havePort(name));
     if (havePort(name)) {
         CERR << "createOutputPort: already have port/parameter with name " << name << std::endl;
@@ -931,6 +978,24 @@ bool Module::setPortState(const Port *port, message::ItemInfo::PortState state)
     return true;
 }
 
+void Module::setPortFlags(const std::string &portName, Port::Flags flags)
+{
+    auto *p = findInputPort(portName);
+    if (!p) {
+        CERR << "Module::setPortFlags: input port " << portName << " not found" << std::endl;
+    }
+    assert(p);
+    setPortFlags(p, flags);
+}
+
+void Module::setPortFlags(Port *port, Port::Flags flags)
+{
+    assert(port);
+    port->setFlags(flags);
+    message::ChangePortFlags msg(*port, flags);
+    sendMessage(msg);
+}
+
 bool Module::addObject(const std::string &portName, vistle::Object::const_ptr object)
 {
     auto *p = findOutputPort(portName);
@@ -943,10 +1008,10 @@ bool Module::addObject(const std::string &portName, vistle::Object::const_ptr ob
 
 bool Module::addObject(Port *port, vistle::Object::const_ptr object)
 {
-    assert(!object || object->getCreator() == id());
-
     if (!object)
         return false;
+
+    assert(object->getCreator() == id());
 
     m_withOutput.insert(port);
 
@@ -1044,8 +1109,9 @@ vistle::Object::const_ptr Module::takeFirstObject(const std::string &portName)
 void Module::addResultCache(ResultCacheBase &cache)
 {
     if (!m_useResultCache) {
+        setCurrentParameterGroup("System");
         m_useResultCache =
-            addIntParameter("_use_result_cache", "whether to try to cache results for re-use in subseqeuent timesteps",
+            addIntParameter("_use_result_cache", "whether to try to cache results for re-use in subsequent timesteps",
                             true, Parameter::Boolean);
     }
     cache.enable(m_useResultCache->getValue());
@@ -1158,7 +1224,8 @@ bool Module::addInputObject(int sender, const std::string &senderPort, const std
     Port *p = findInputPort(portName);
 
     if (p) {
-        m_cache.addObject(portName, object);
+        auto isComputePort = !(p->flags() & Port::NOCOMPUTE);
+        m_cache.addObject(portName, object, isComputePort);
         p->objects().push_back(object);
         return true;
     }
@@ -1769,6 +1836,8 @@ bool Module::handleMessage(const vistle::message::Message *message, const Messag
     case message::BUSY:
     case message::REMOTERENDERING:
     case message::ITEMINFO:
+    case message::COLORMAP:
+    case message::REMOVECOLORMAP:
         break;
 
     default:
@@ -2202,7 +2271,7 @@ bool Module::handleExecute(const vistle::message::Execute *exec)
                     }
                     computeOk = true;
                 } else {
-                    PROF_SCOPE("Module::compute");
+                    PROF_SCOPE(PROF_CTX("Module::compute"));
                     computeOk = compute();
                 }
 
@@ -2339,7 +2408,9 @@ void Module::setPortOptional(const Port *port, bool optional)
         return;
 
     if (optional) {
-        m_portState[port] = message::ItemInfo::PortState::Optional;
+        auto state = message::ItemInfo::PortState::Optional;
+        m_portState[port] = state;
+        setPortState(port, state);
     } else {
         m_portState.erase(port);
     }
@@ -2649,7 +2720,7 @@ bool Module::prepareWrapper(const message::Execute *exec)
     if (reducePolicy() == message::ReducePolicy::Never)
         return true;
 
-    PROF_SCOPE("Module::prepare");
+    PROF_SCOPE(PROF_CTX("Module::prepare"));
     return prepare();
 }
 
@@ -2682,11 +2753,16 @@ bool Module::compute()
     }
     m_tasks.push_back(task);
 
+    if (concurrency == 1) {
+        // don't spawn useless thread
+        return compute(task);
+    }
+
     std::unique_lock<std::mutex> guard(task->m_mutex);
     auto tname = std::to_string(id()) + "b" + std::to_string(m_tasks.size()) + ":" + name();
     task->m_future = std::async(std::launch::async, [this, tname, task] {
-        PROF_FUNC();
         setThreadName(tname);
+        PROF_FUNC();
         return compute(task);
     });
     return true;
@@ -2735,7 +2811,7 @@ bool Module::reduceWrapper(const message::Execute *exec, bool reordered)
             if (!reordered) {
                 for (int t = 0; t < m_numTimesteps; ++t) {
                     if (!cancelRequested(sync)) {
-                        PROF_SCOPE("Module::reduce(timestep)");
+                        PROF_SCOPE(PROF_CTX("Module::reduce(timestep)"));
                         //CERR << "run reduce(t=" << t << "): generation = " << m_generation << std::endl;
                         ret &= reduce(t);
                     }
@@ -2746,7 +2822,7 @@ bool Module::reduceWrapper(const message::Execute *exec, bool reordered)
         case message::ReducePolicy::Locally:
         case message::ReducePolicy::OverAll: {
             if (!cancelRequested(sync)) {
-                PROF_SCOPE("Module::reduce:overall");
+                PROF_SCOPE(PROF_CTX("Module::reduce:overall"));
                 //CERR << "run reduce(t=" << -1 << "): generation = " << m_generation << std::endl;
                 ret = reduce(-1);
             }
@@ -2995,7 +3071,10 @@ void BlockTask::addAllObjects()
 bool BlockTask::wait()
 {
     waitDependencies();
-    bool result = m_future.get();
+    bool result = true;
+    if (m_future.valid()) {
+        result = m_future.get();
+    }
     addAllObjects();
     return result;
 }
@@ -3011,13 +3090,6 @@ bool BlockTask::waitDependencies()
     m_dependencies.clear();
 
     return true;
-}
-
-template<class Payload>
-bool Module::sendMessageWithPayload(message::Message &message, Payload &payload) const
-{
-    auto pl = addPayload(message, payload);
-    return this->sendMessage(message, &pl);
 }
 
 int Module::shmLeader(int rank) const

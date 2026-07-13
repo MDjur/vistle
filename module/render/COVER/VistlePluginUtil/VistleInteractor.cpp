@@ -1,5 +1,6 @@
 #include "VistleInteractor.h"
 #include "VistleRenderObject.h"
+#include "vistle/core/message.h"
 #include <cover/coVRAnimationManager.h>
 #include <vistle/core/parameter.h>
 #include <vistle/module/module.h>
@@ -21,13 +22,10 @@ VistleInteractor::VistleInteractor(const MessageSender *sender, const std::strin
 
 VistleInteractor::~VistleInteractor()
 {
+    m_stringParams.clear();
+    m_intVecParams.clear();
+    m_floatVecParams.clear();
     m_parameterMap.clear();
-    for (auto &i: intArrays) {
-        delete[] i;
-    }
-    for (auto &f: floatArrays) {
-        delete[] f;
-    }
 }
 
 const char *VistleInteractor::getModuleDisplayName() const
@@ -105,7 +103,7 @@ bool VistleInteractor::isSame(coInteractor *i) const
 /// execute the Module
 void VistleInteractor::executeModule()
 {
-    auto &anim = *opencover::coVRAnimationManager::instance();
+    const auto &anim = *opencover::coVRAnimationManager::instance();
     double dt = 0.;
     if (anim.animationRunning() && std::abs(anim.getCurrentSpeed()) > 0.) {
         dt = 1. / anim.getCurrentSpeed();
@@ -118,7 +116,10 @@ void VistleInteractor::executeModule()
 
     message::Execute exec(m_moduleId, t, dt);
     exec.setDestId(message::Id::MasterHub);
-    sendMessage(exec);
+    auto pl = message::addPayload(exec, message::Execute::Payload(m_changedParameters));
+    m_changedParameters.clear();
+
+    sendMessage(exec, &pl);
 }
 
 /// copy the Module to same host
@@ -258,8 +259,9 @@ int VistleInteractor::getIntVectorParam(const std::string &paraName, int &numEle
 
     const IntParamVector &v = vparam->getValue();
     numElem = v.dim;
-    val = new int[numElem];
-    intArrays.push_back(val);
+    auto &result = m_intVecParams[paraName];
+    result.resize(numElem);
+    val = result.data();
     for (int i = 0; i < numElem; ++i) {
         val[i] = v[i];
     }
@@ -280,8 +282,9 @@ int VistleInteractor::getFloatVectorParam(const std::string &paraName, int &numE
 
     const ParamVector &v = vparam->getValue();
     numElem = v.dim;
-    val = new float[numElem];
-    floatArrays.push_back(val);
+    auto &result = m_floatVecParams[paraName];
+    result.resize(numElem);
+    val = result.data();
     for (int i = 0; i < numElem; ++i) {
         val[i] = v[i];
     }
@@ -301,7 +304,9 @@ int VistleInteractor::getStringParam(const std::string &paraName, const char *&v
         return -1;
     }
 
-    val = sparam->getValue().c_str();
+    auto &result = m_stringParams[paraName];
+    result = sparam->getValue();
+    val = result.c_str();
 
     return 0;
 }
@@ -364,13 +369,15 @@ int VistleInteractor::getFileBrowserParam(const std::string &paraName, char *&va
 
 // --- set-Functions:
 
-void VistleInteractor::sendMessage(const message::Message &msg) const
+void VistleInteractor::sendMessage(const message::Message &msg, const buffer *pl) const
 {
-    m_sender->sendMessage(msg);
+    m_sender->sendMessage(msg, pl);
 }
 
 void VistleInteractor::sendParamMessage(const std::shared_ptr<Parameter> param) const
 {
+    m_changedParameters.push_back(param->getName());
+
     message::SetParameter m(m_moduleId, param->getName(), param);
     m.setDestId(m_moduleId);
     if (param->isImmediate()) {
@@ -443,7 +450,7 @@ void VistleInteractor::setVectorParam(const char *name, int numElem, float *fiel
     std::vector<ParamVector::value_type> v;
     for (int i = 0; i < numElem; ++i)
         v.push_back(field[i]);
-    vparam->setValue(ParamVector(numElem, &v[0]));
+    vparam->setValue(ParamVector(numElem, v.data()));
     sendParamMessage(vparam);
 }
 
@@ -464,7 +471,7 @@ void VistleInteractor::setVectorParam(const char *name, int numElem, int *field)
     std::vector<IntParamVector::value_type> v;
     for (int i = 0; i < numElem; ++i)
         v.push_back(field[i]);
-    vparam->setValue(IntParamVector(numElem, &v[0]));
+    vparam->setValue(IntParamVector(numElem, v.data()));
     sendParamMessage(vparam);
 }
 

@@ -44,7 +44,7 @@ public:
         m_symbols.add_variable("p.x", m_position[0]);
         m_symbols.add_variable("p.y", m_position[1]);
         m_symbols.add_variable("p.z", m_position[2]);
-        m_symbols.add_vector("p", &m_position[0], 3);
+        m_symbols.add_vector("p", m_position.data(), 3);
 
         m_resultDim = 1;
         m_symbols.add_vector("result", m_result.data(), m_resultDim);
@@ -68,7 +68,7 @@ public:
         m_compiled = false;
         m_vector[name] = &val;
         auto dim = val.size();
-        m_symbols.add_vector(name, &val[0], dim);
+        m_symbols.add_vector(name, val.data(), dim);
         if (dim >= 1)
             m_symbols.add_variable(name + ".x", val[0]);
         if (dim >= 2)
@@ -244,9 +244,6 @@ Calc::Calc(const std::string &name, int moduleID, mpi::communicator comm): Modul
     V_ENUM_SET_CHOICES(m_outputType, OutputType);
     m_species = addStringParameter("species", "species of output data", "computed");
 }
-
-Calc::~Calc()
-{}
 
 bool Calc::compute(const std::shared_ptr<BlockTask> &task) const
 {
@@ -483,7 +480,7 @@ bool Calc::compute(const std::shared_ptr<BlockTask> &task) const
     if (dout) {
         dout->setGrid(gridOut);
         dout->copyAttributes(din[0]);
-        dout->addAttribute(attribute::Species, m_species->getValue());
+        dout->describe(m_species->getValue(), id());
 
         updateMeta(dout);
         task->addObject("data_out", dout);

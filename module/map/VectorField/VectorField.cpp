@@ -20,9 +20,14 @@ using namespace vistle;
 
 VectorField::VectorField(const std::string &name, int moduleID, mpi::communicator comm): Module(name, moduleID, comm)
 {
-    createInputPort("grid_in", "vector data mapped to grid or geometry");
-    createInputPort("data_in", "mapped data field");
-    createOutputPort("grid_out", "line strokes with mapped data");
+    m_gridIn = createInputPort("grid_in", "vector data mapped to grid or geometry");
+    m_dataIn = createInputPort("data_in", "mapped data field");
+    m_gridOut = createOutputPort("grid_out", "line strokes");
+    m_dataOut = createOutputPort("data_out", "line strokes with mapped data");
+    linkPorts(m_gridIn, m_gridOut);
+    linkPorts(m_gridIn, m_dataOut);
+    linkPorts(m_dataIn, m_dataOut);
+    setPortOptional(m_dataIn, true);
 
     auto MaxLength = std::numeric_limits<Scalar>::max();
 
@@ -33,15 +38,11 @@ VectorField::VectorField(const std::string &name, int moduleID, mpi::communicato
     V_ENUM_SET_CHOICES(m_attachmentPoint, AttachmentPoint);
     m_range = addVectorParameter("range", "allowed length range (before scaling)", ParamVector(0., MaxLength));
     setParameterMinimum(m_range, ParamVector(0., 0.));
-    m_allCoordinates =
-        addIntParameter("all_coordinates", "include all or only referenced coordinates", false, Parameter::Boolean);
 }
-
-VectorField::~VectorField() = default;
 
 bool VectorField::compute()
 {
-    auto vecs = expect<Vec<Scalar, 3>>("grid_in");
+    auto vecs = expect<Vec<Scalar, 3>>(m_gridIn);
     if (!vecs) {
         sendError("no vector input");
         return true;
@@ -81,8 +82,8 @@ bool VectorField::compute()
 
     DataBase::ptr mapped;
     DataBase::const_ptr data;
-    if (isConnected("data_in")) {
-        data = expect<DataBase>("data_in");
+    if (isConnected(*m_dataIn) && isConnected(*m_dataOut)) {
+        data = expect<DataBase>(m_dataIn);
         if (data) {
             if (data->guessMapping() == DataBase::Element) {
                 if (!perElement) {
@@ -104,15 +105,14 @@ bool VectorField::compute()
                           (unsigned long)numCoords, (unsigned long)data->getSize());
                 return true;
             }
-
-            mapped = data->cloneType();
+            mapped = data->clone();
         }
     }
 
     bool indexed = false;
     Index numPoints = numCoords;
     std::vector<Index> verts;
-    if (!perElement && !m_allCoordinates->getValue()) {
+    if (!perElement) {
         Index nconn = 0;
         const Index *cl = nullptr;
         if (auto tri = Triangles::as(split.geometry)) {
@@ -144,8 +144,8 @@ bool VectorField::compute()
     const AttachmentPoint att = (AttachmentPoint)m_attachmentPoint->getValue();
 
     Lines::ptr lines(new Lines(numPoints, 2 * numPoints, 2 * numPoints));
-    const auto px = &coords->x()[0], py = &coords->y()[0], pz = &coords->z()[0];
-    const auto vx = &vecs->x()[0], vy = &vecs->y()[0], vz = &vecs->z()[0];
+    const auto px = coords->x().data(), py = coords->y().data(), pz = coords->z().data();
+    const auto vx = vecs->x().data(), vy = vecs->y().data(), vz = vecs->z().data();
     auto lx = lines->x().data(), ly = lines->y().data(), lz = lines->z().data();
     auto el = lines->el().data(), cl = lines->cl().data();
 
@@ -204,21 +204,14 @@ bool VectorField::compute()
     lines->setTransform(coords->getTransform());
     updateMeta(lines);
 
+    if (isConnected(*m_gridOut)) {
+        addObject(m_gridOut, lines);
+    }
     if (mapped) {
-        mapped->setSize(numPoints * 2);
-        for (Index i = 0; i < numPoints; ++i) {
-            Index ii = indexed ? verts[i] : i;
-            mapped->copyEntry(i * 2, data, ii);
-            mapped->copyEntry(i * 2 + 1, data, ii);
-        }
-        mapped->setMeta(data->meta());
-        mapped->copyAttributes(data);
-
+        mapped->setMapping(DataBase::Element);
         mapped->setGrid(lines);
         updateMeta(mapped);
-        addObject("grid_out", mapped);
-    } else {
-        addObject("grid_out", lines);
+        addObject(m_dataOut, mapped);
     }
 
     return true;

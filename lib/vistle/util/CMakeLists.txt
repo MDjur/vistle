@@ -10,10 +10,12 @@ set(util_SOURCES
     fileio.cpp
     findself.cpp
     hostname.cpp
+    ipaddress.cpp
     listenv4v6.cpp
     netpbmimage.cpp
     sleep.cpp
     stopwatch.cpp
+    strings.cpp
     sysdep.cpp
     threadname.cpp
     tools.cpp
@@ -38,13 +40,16 @@ set(util_HEADERS
     filesystem.h
     findself.h
     hostname.h
+    ipaddress.h
     listenv4v6.h
     math.h
+    meta.h
     netpbmimage.h
     pybind.h
     sleep.h
     ssize_t.h
     stopwatch.h
+    strings.h
     sysdep.h
     threadname.h
     tools.h
@@ -68,6 +73,8 @@ vistle_target_link_libraries(
     PRIVATE
     Boost::timer
     PRIVATE
+    Boost::locale
+    PRIVATE
     Threads::Threads
     PRIVATE
     ${BOTAN_LIBRARIES})
@@ -79,10 +86,10 @@ if(VISTLE_PROFILE_NVTX)
 elseif(VISTLE_PROFILE_CHROME)
     target_compile_definitions(vistle_util PUBLIC VISTLE_PROFILE_CHROME)
     target_include_directories(vistle_util SYSTEM PUBLIC $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/lib/3rdparty/profile_chrome> $<INSTALL_INTERFACE:include>)
-endif()
-
-if(BOTAN_VERSION VERSION_GREATER_EQUAL 3)
-    set_property(TARGET vistle_util PROPERTY CXX_STANDARD 20)
+elseif(VISTLE_PROFILE_ROCTX)
+    vistle_find_package(rocprofiler-sdk-roctx REQUIRED)
+    vistle_target_link_libraries(vistle_util PUBLIC rocprofiler-sdk-roctx::rocprofiler-sdk-roctx-shared-library)
+    target_compile_definitions(vistle_util PUBLIC VISTLE_PROFILE_ROCTX)
 endif()
 
 if(HWLOC_FOUND)
@@ -101,6 +108,5 @@ set(util_mpi_SOURCES shmconfig.cpp)
 set(_util_mpi_SOURCES shmconfig.h)
 
 vistle_add_library(vistle_util_mpi EXPORT STATIC ${util_mpi_SOURCES} ${util_mpi_HEADERS})
-target_include_directories(vistle_util SYSTEM PRIVATE ${MPI_INCLUDE_DIRS})
 vistle_target_link_libraries(vistle_util_mpi PRIVATE ${BOOST_MPI})
 set_target_properties(vistle_util_mpi PROPERTIES POSITION_INDEPENDENT_CODE TRUE)

@@ -140,6 +140,19 @@ bool ParameterManager::handleMessage(const message::RemoveParameter &remove)
     return removeParameter(name);
 }
 
+bool ParameterManager::handleMessage(const message::ConfigureParameter &message)
+{
+    if (message.destId() != id())
+        return false;
+    auto it = m_parameters.find(message.getName());
+    if (it == m_parameters.end()) {
+        return false;
+    }
+    it->second.param->setConfiguration(message.configType(), message.value());
+    return true;
+}
+
+
 bool ParameterManager::handleMessage(const message::SetParameter &param)
 {
     if (param.destId() != id())
@@ -149,6 +162,12 @@ bool ParameterManager::handleMessage(const message::SetParameter &param)
     bool handled = false;
     switch (param.getParameterType()) {
     case Parameter::Invalid:
+        if (param.isInitialization()) {
+            applyDelayedChanges();
+            for (auto &p: m_parameters) {
+                resetParameterToDefault(p.first);
+            }
+        }
         applyDelayedChanges();
         handled = true;
         break;
@@ -322,6 +341,21 @@ void ParameterManager::setParameterChoices(Parameter *param, const std::vector<s
     sendParameterMessageWithPayload(sc, pl);
 }
 
+void ParameterManager::configureParameter(const std::string &name, Parameter::ConfigurationType type, int value)
+{
+    auto p = findParameter(name);
+    if (p)
+        configureParameter(p.get(), type, value);
+}
+
+void ParameterManager::configureParameter(Parameter *param, Parameter::ConfigurationType type, int value)
+{
+    param->setConfiguration(type, value);
+    message::ConfigureParameter cp(*param, type, value);
+    cp.setDestId(message::Id::ForBroadcast);
+    sendParameterMessage(cp);
+}
+
 void ParameterManager::setParameterFilters(const std::string &name, const std::string &filters)
 {
     auto p = findParameter(name);
@@ -339,27 +373,53 @@ void ParameterManager::setParameterFilters(StringParameter *param, const std::st
 }
 
 template<class V>
-V getParameterDefault(config::Access *config, const std::string &module, const std::string &name, const V &value)
+V getParameterDefault(config::Access *config, const std::string &module, const std::string &name, V value)
 {
-    if (!config)
+    if (!config) {
         return value;
-    if (name.find("_config:") == 0) // avoid recursive default look-up for config parameters
+    }
+    if (name.find("_config:") == 0) {
+        // avoid recursive default look-up for config parameters
         return value;
+    }
 
     auto def = config->value<V>("modules/parameters", module, name, value);
+    if (def->exists()) {
+        return def->value();
+    }
     if (!name.empty() && name[0] == '_') {
         if (!def->exists()) {
+            if (def->hasDefaultValue()) {
+                value = def->defaultValue();
+            }
             // look up defaults for system parameters
             def = config->value<V>("modules/default", module, name, value);
         }
+        if (def->exists()) {
+            return def->value();
+        }
         if (!def->exists()) {
+            if (def->hasDefaultValue()) {
+                value = def->defaultValue();
+            }
             // global user overrides for system parameters
-            def = config->value<V>("modules/parameters", "ALL", name, value);
+            def = config->value<V>("modules/parameters", "ALL", name);
         }
         if (!def->exists()) {
+            if (def->hasDefaultValue()) {
+                value = def->defaultValue();
+            }
             // look up common default for system parameters
-            def = config->value<V>("modules/default", "ALL", name, value);
+            def = config->value<V>("modules/default", "ALL", name);
         }
+        if (def->exists()) {
+            return def->value();
+        } else {
+            if (def->hasDefaultValue()) {
+                value = def->defaultValue();
+            }
+        }
+        return value;
     }
     return def->value();
 }
@@ -538,8 +598,57 @@ StringParamVector ParameterManager::getStringVectorParameter(const std::string &
     return value;
 }
 
+template<class T>
+bool ParameterManager::resetParameterToDefault(Parameter *parameter, const message::SetParameter *inResponseTo)
+{
+    if (!parameter) {
+        CERR << "resetParameterToDefault: null parameter" << std::endl;
+        return false;
+    }
+
+    auto param = dynamic_cast<ParameterBase<T> *>(parameter);
+    if (!param) {
+        CERR << "resetParameterToDefault: type mismatch" << std::endl;
+        return false;
+    }
+
+    param->setValue(param->getDefaultValue());
+    return updateParameter(param->getName(), param, inResponseTo, Parameter::Value);
+}
+
+bool ParameterManager::resetParameterToDefault(const std::string &name, const message::SetParameter *inResponseTo)
+{
+    auto param = findParameter(name);
+    if (!param) {
+        CERR << "resetParameterToDefault: parameter " << name << " not found" << std::endl;
+        return false;
+    }
+
+    switch (param->type()) {
+    case Parameter::Integer:
+        return resetParameterToDefault<Integer>(param.get(), inResponseTo);
+    case Parameter::Float:
+        return resetParameterToDefault<Float>(param.get(), inResponseTo);
+    case Parameter::Vector:
+        return resetParameterToDefault<ParameterVector<Float>>(param.get(), inResponseTo);
+    case Parameter::IntVector:
+        return resetParameterToDefault<ParameterVector<Integer>>(param.get(), inResponseTo);
+    case Parameter::String:
+        return resetParameterToDefault<std::string>(param.get(), inResponseTo);
+    case Parameter::StringVector:
+        return resetParameterToDefault<ParameterVector<std::string>>(param.get(), inResponseTo);
+    default:
+        CERR << "resetParameterToDefault: parameter " << name << " has invalid type " << param->type() << std::endl;
+        return false;
+    }
+
+    return true;
+}
+
 bool ParameterManager::setParameterReadOnly(Parameter *param, bool readOnly)
 {
+    if (!param)
+        return false;
     param->setReadOnly(readOnly);
     return updateParameter(param->getName(), param, nullptr, Parameter::Other);
 }

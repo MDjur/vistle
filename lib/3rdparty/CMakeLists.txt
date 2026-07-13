@@ -79,24 +79,20 @@ endif()
 #
 # BigWhoop
 #
-include_directories(${BIGWHOOP_INCLUDE_DIRS})
+vistle_find_package(Catch2 REQUIRED)
+# override the fetch content from BigWhoop to force an installed Catch2
+include(FetchContent)
+fetchcontent_declare(Catch2 FIND_PACKAGE_ARGS)
+fetchcontent_makeavailable(Catch2)
+
 add_subdirectory(BigWhoop)
 
 # enable POSIX features required by BigWhoop
 target_compile_definitions(bwclib PRIVATE _POSIX_C_SOURCE=200809L)
-if(WIN32 AND BUILD_SHARED_LIBS)
-    set_target_properties(bwclib PROPERTIES WINDOWS_EXPORT_ALL_SYMBOLS ON)
-endif()
-# we must call this command (taken from BigWhoop/src/library/CMakeLists.txt)
-# to generate the public header file for BigWhoop
-execute_process(
-    COMMAND python3 public_header.py ${PYTHON_ARGUMENT}
-    WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/BigWhoop
-    RESULT_VARIABLE result
-    ERROR_VARIABLE error_output)
+set_target_properties(bwclib PROPERTIES WINDOWS_EXPORT_ALL_SYMBOLS ON)
 
 if(CMAKE_BUILD_TYPE STREQUAL "Release")
-    find_package(OpenMP)
+    vistle_find_package(OpenMP)
     if(OpenMP_CXX_FOUND)
         target_link_libraries(bwclib PRIVATE OpenMP::OpenMP_CXX)
     endif()
@@ -130,7 +126,15 @@ if(NOT VISTLE_GUI_ONLY)
         set(Viskores_ENABLE_MPI OFF)
         #self.define_from_variant("Viskores_ENABLE_OPENMP", "openmp"),
         set(Viskores_ENABLE_DEVELOPER_FLAGS OFF)
-        set(Viskores_ENABLE_RENDERING OFF)
+        if(TARGET anari::anari)
+            set(Viskores_ENABLE_RENDERING ON)
+            set(Viskores_ENABLE_ANARI ON)
+            set(WITH_ANARI "YES")
+        else()
+            set(Viskores_ENABLE_RENDERING OFF)
+            set(Viskores_ENABLE_ANARI OFF)
+            set(WITH_ANARI "NO")
+        endif()
         set(Viskores_ENABLE_TESTING OFF)
         set(Viskores_ENABLE_TESTING_LIBRARY OFF)
         set(Viskores_INSTALL_EXAMPLES OFF)
@@ -142,13 +146,13 @@ if(NOT VISTLE_GUI_ONLY)
         #set(Viskores_USE_DEFAULT_TYPES_FOR_ASCENT", "ascent_types"),
         set(Viskores_USE_DOUBLE_PRECISION ${VISTLE_DOUBLE_PRECISION})
 
-        set(Viskores_ENABLE_TBB ${TBB_FOUND})
+        set(Viskores_ENABLE_OPENMP ${VISTLE_USE_OPENMP})
         set(Viskores_ENABLE_CUDA ${VISTLE_CUDA_ENABLED})
         set(Viskores_ENABLE_KOKKOS ${VISTLE_USE_KOKKOS})
         if(NOT ${Viskores_ENABLE_KOKKOS}
            AND NOT ${Viskores_ENABLE_CUDA}
-           AND NOT ${Viskores_ENABLE_TBB})
-            set(Viskores_ENABLE_OPENMP ${VISTLE_USE_OPENMP})
+           AND NOT ${Viskores_ENABLE_OPENMP})
+            set(Viskores_ENABLE_TBB ${TBB_FOUND})
         endif()
 
         #set(Viskores_INSTALL_LIB_DIR "${_vtk_build_LIBRARY_DESTINATION}")
@@ -169,10 +173,10 @@ if(NOT VISTLE_GUI_ONLY)
         #set(Viskores_USE_DEFAULT_SYMBOL_VISIBILITY OFF)
         set(Viskores_SKIP_LIBRARY_VERSIONS ON)
 
-        set(Viskores_DEFAULT_TYPES_HEADER "../../../ViskoresDefaultTypesVistle.h.in")
+        set(Viskores_USE_DEFAULT_TYPES_FOR_VISTLE "YES")
 
-        set(Viskores_MODULE_ENABLE_viskores_io "NO")
-        set(Viskores_MODULE_ENABLE_viskores_source "NO")
+        set(Viskores_MODULE_ENABLE_viskores_io ${WITH_ANARI})
+        set(Viskores_MODULE_ENABLE_viskores_source ${WITH_ANARI})
 
         set(Viskores_GROUP_ENABLE_Filters "DONT_WANT")
         set(Viskores_GROUP_ENABLE_FiltersCommon "DONT_WANT")
@@ -183,10 +187,10 @@ if(NOT VISTLE_GUI_ONLY)
         set(Viskores_MODULE_ENABLE_viskores_filter_connected_components "NO")
         set(Viskores_MODULE_ENABLE_viskores_filter_density_esimate "NO")
         set(Viskores_MODULE_ENABLE_viskores_filter_entity_extraction "YES")
-        set(Viskores_MODULE_ENABLE_viskores_filter_field_transform "NO")
+        set(Viskores_MODULE_ENABLE_viskores_filter_field_transform "YES")
         set(Viskores_MODULE_ENABLE_viskores_filter_flow "NO")
         set(Viskores_MODULE_ENABLE_viskores_filter_geometry_refinement "YES")
-        set(Viskores_MODULE_ENABLE_viskores_filter_image_processing "NO")
+        set(Viskores_MODULE_ENABLE_viskores_filter_image_processing ${WITH_ANARI})
         #set(Viskores_MODULE_ENABLE_viskores_filter_mesh_info "NO")
         set(Viskores_MODULE_ENABLE_viskores_filter_multiblock "NO")
         set(Viskores_MODULE_ENABLE_viskores_filter_resampling "NO")
@@ -197,13 +201,17 @@ if(NOT VISTLE_GUI_ONLY)
         set(Viskores_MODULE_ENABLE_viskores_filter_zfp "NO")
 
         add_subdirectory(viskores)
-        add_library(viskores::cont ALIAS viskores_cont)
-        add_library(viskores::filter ALIAS viskores_filter)
-        add_library(viskores::worklet ALIAS viskores_worklet)
+        add_library(vistle::viskores_cont ALIAS viskores_cont)
+        add_library(vistle::viskores_filter ALIAS viskores_filter)
+        add_library(vistle::viskores_worklet ALIAS viskores_worklet)
+        if(TARGET viskores_rendering)
+            add_library(vistle::viskores_rendering ALIAS viskores_rendering)
+        endif()
+        if(TARGET viskores_anari)
+            add_library(vistle::viskores_anari ALIAS viskores_anari)
+        endif()
         #add_library(viskores_io ALIAS viskores::io)
-        #add_library(viskores_rendering ALIAS viskores::rendering)
         #add_library(viskores_source ALIAS viskores::source)
-        #add_library(viskores_worklet ALIAS viskores::worklet)
 
     endif()
 
@@ -261,35 +269,41 @@ if(NOT VISTLE_GUI_ONLY)
     add_subdirectory(pybind11)
 endif()
 
+#yas
+add_library(vistle_yas INTERFACE)
+target_include_directories(vistle_yas SYSTEM INTERFACE $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/yas/include>)
+vistle_export_library(vistle_yas)
 if(VISTLE_INSTALL_3RDPARTY)
-    #yas
     install(
         DIRECTORY yas/include/yas
         DESTINATION include/vistle/3rdparty
         COMPONENT Devel)
-
-    #eigen3
-    install(
-        DIRECTORY eigen3
-        DESTINATION include/vistle/3rdparty
-        COMPONENT Devel)
 endif()
 
-# vistle_find_package(Eigen3 REQUIRED)
-add_library(eigen INTERFACE)
-add_library(Eigen3::Eigen ALIAS eigen)
-set(EIGEN_DEFINITIONS "-DEIGEN_DEFAULT_DENSE_INDEX_TYPE=int" "-DEIGEN_DONT_PARALLELIZE") # also disable OpenMP for eigen
-target_compile_definitions(eigen INTERFACE ${EIGEN_DEFINITIONS})
-#set(EIGEN3_INCLUDE_PATH "${PROJECT_SOURCE_DIR}/lib/3rdparty")
-target_include_directories(eigen INTERFACE $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}> $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>/eigen3
-                                           $<INSTALL_INTERFACE:${INCLUDE_INSTALL_DIR}> $<INSTALL_INTERFACE:${INCLUDE_INSTALL_DIR}>/eigen3)
-# Export as title case Eigen
-set_target_properties(eigen PROPERTIES EXPORT_NAME Eigen)
-vistle_export_library(eigen)
+#eigen3
+if(VISTLE_INTERNAL_EIGEN)
+    if(VISTLE_INSTALL_3RDPARTY)
+        install(
+            DIRECTORY eigen3
+            DESTINATION include/vistle/3rdparty
+            COMPONENT Devel)
+        #install (TARGETS eigen EXPORT Eigen3Targets)
+    endif()
 
-#install (TARGETS eigen EXPORT Eigen3Targets)
-
-# add_definitions(-DEIGEN_DEFAULT_DENSE_INDEX_TYPE=short)
+    # vistle_find_package(Eigen3 REQUIRED)
+    add_library(vistle_eigen INTERFACE)
+    set(EIGEN_DEFINITIONS "-DEIGEN_DEFAULT_DENSE_INDEX_TYPE=int" "-DEIGEN_DONT_PARALLELIZE") # also disable OpenMP for eigen
+    target_compile_definitions(vistle_eigen INTERFACE ${EIGEN_DEFINITIONS})
+    # add_definitions(-DEIGEN_DEFAULT_DENSE_INDEX_TYPE=short)
+    #set(EIGEN3_INCLUDE_PATH "${PROJECT_SOURCE_DIR}/lib/3rdparty")
+    target_include_directories(vistle_eigen SYSTEM BEFORE INTERFACE $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}> $<INSTALL_INTERFACE:${INCLUDE_INSTALL_DIR}>)
+    target_include_directories(vistle_eigen SYSTEM BEFORE INTERFACE $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>/eigen3
+                                                                    $<INSTALL_INTERFACE:${INCLUDE_INSTALL_DIR}>/eigen3)
+    # Export as title case Eigen
+    set_target_properties(vistle_eigen PROPERTIES EXPORT_NAME VistleEigen)
+    add_library(Eigen3::Eigen ALIAS vistle_eigen)
+    vistle_export_library(vistle_eigen)
+endif()
 
 include(cmrc/CMakeRC.cmake)
 vistle_export_library(cmrc-base)

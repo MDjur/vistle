@@ -14,13 +14,12 @@ namespace mpi = boost::mpi;
 class Sample: public vistle::Module {
 public:
     Sample(const std::string &name, int moduleID, mpi::communicator comm);
-    ~Sample();
 
 private:
-    //virtual bool compute() override;
-    virtual bool compute(const std::shared_ptr<vistle::BlockTask> &task) const override;
+    bool compute(const std::shared_ptr<vistle::BlockTask> &task) const override;
 
-    virtual bool reduce(int timestep) override;
+    bool prepare() override;
+    bool reduce(int timestep) override;
     bool objectAdded(int sender, const std::string &senderPort, const vistle::Port *port) override;
     bool changeParameter(const vistle::Parameter *p) override;
 
@@ -28,7 +27,7 @@ private:
                      vistle::DataBase::ptr &sampled);
 
     vistle::IntParameter *m_mode, *m_valOutside, *m_hits;
-    vistle::GridInterface::InterpolationMode mode;
+    vistle::GridInterface::InterpolationMode m_modeVal;
     vistle::Port *m_out = nullptr;
     vistle::IntParameter *m_createCelltree;
     vistle::FloatParameter *m_userDef;
@@ -37,9 +36,7 @@ private:
     std::vector<vistle::DataBase::const_ptr> dataList;
     std::vector<int> blockIdx;
 
-    bool m_useCelltree = false;
-
-    float NO_VALUE = 0.0;
+    bool m_useCelltree = true;
 };
 
 #endif

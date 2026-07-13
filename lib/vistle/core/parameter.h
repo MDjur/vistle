@@ -1,12 +1,12 @@
 #ifndef VISTLE_CORE_PARAMETER_H
 #define VISTLE_CORE_PARAMETER_H
 
-#include <string>
-#include <sstream>
-#include <iostream>
 #include <algorithm>
+#include <iostream>
 #include <limits>
+#include <map>
 #include <memory>
+#include <string>
 #include <boost/mpl/vector.hpp>
 
 #include <vistle/util/enum.h>
@@ -59,6 +59,11 @@ public:
                                         (InvalidPresentation) // keep last
     )
 
+    DEFINE_ENUM_WITH_STRING_CONVERSIONS(ConfigurationType,
+                                        (RendererGui) // show parameter in renderer, if possible
+                                        (NumConfigurationTypes) // keep last
+    )
+
     DEFINE_ENUM_WITH_STRING_CONVERSIONS(RangeType,
                                         // keep in that order
                                         (Minimum) // also used for filebrowser filters
@@ -79,17 +84,21 @@ public:
 
     virtual operator std::string() const = 0;
     virtual bool isDefault() const = 0;
+    bool hasValue() const;
     virtual bool checkChoice(const std::vector<std::string> &choices) const { return true; }
     int module() const;
     const std::string &getName() const;
     Type type() const;
     Presentation presentation() const;
+    int configuration(ConfigurationType type, int defaultValue = 0) const;
+    void setConfiguration(ConfigurationType type, int value);
     const std::string &description() const;
     const std::vector<std::string> &choices() const;
     bool isReadOnly() const;
     bool isImmediate() const;
 
 protected:
+    bool m_hasValue = false;
     std::vector<std::string> m_choices;
 
 private:
@@ -102,6 +111,7 @@ private:
     bool m_groupExpanded = true;
     bool m_immediate = false;
     bool m_readOnly = false;
+    std::map<ConfigurationType, int> m_configuration;
 
     friend class ParameterManager;
     friend class message::SetParameter;
@@ -142,6 +152,7 @@ class ParameterBase: public Parameter {
 
     virtual bool setValue(T value, bool init = false, bool delayed = false)
     {
+        m_hasValue = true;
         if (init)
             m_defaultValue = value;
         else if (!delayed && !checkValue(value))
@@ -155,13 +166,22 @@ class ParameterBase: public Parameter {
 public:
     typedef T ValueType;
 
-    ParameterBase(int moduleId, const std::string &name, T value = T())
+    ParameterBase(int moduleId, const std::string &name)
+    : Parameter(moduleId, name, ParameterType<T>::type)
+    , m_value(T())
+    , m_defaultValue(T())
+    , m_minimum(ParameterType<T>::min())
+    , m_maximum(ParameterType<T>::max())
+    {}
+    ParameterBase(int moduleId, const std::string &name, T value)
     : Parameter(moduleId, name, ParameterType<T>::type)
     , m_value(value)
     , m_defaultValue(value)
     , m_minimum(ParameterType<T>::min())
     , m_maximum(ParameterType<T>::max())
-    {}
+    {
+        m_hasValue = true;
+    }
     ParameterBase(const ParameterBase<T> &other)
     : Parameter(other)
     , m_value(other.m_value)
@@ -280,7 +300,8 @@ struct ParameterCheck<Integer> {
             return true;
         }
         if (value < 0 || size_t(value) >= choices.size()) {
-            std::cerr << "IntParameter: choice out of range" << std::endl;
+            std::cerr << "IntParameter: choice " << value << " out of range - have " << choices.size() << " choices"
+                      << std::endl;
             return false;
         }
         return true;

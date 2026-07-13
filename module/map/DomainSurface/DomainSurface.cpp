@@ -48,9 +48,6 @@ DomainSurface::DomainSurface(const std::string &name, int moduleID, mpi::communi
     addResultCache(m_cache);
 }
 
-DomainSurface::~DomainSurface()
-{}
-
 namespace {
 
 template<class Connected>
@@ -98,7 +95,7 @@ bool DomainSurface::compute(const std::shared_ptr<BlockTask> &task) const
     StructuredGridBase::const_ptr sgrid = StructuredGridBase::as(split.geometry);
     UnstructuredGrid::const_ptr ugrid = UnstructuredGrid::as(split.geometry);
     if (!ugrid && !sgrid) {
-        sendError("no grid and no data received");
+        sendError("only structured or unstructured grids supported");
         return true;
     }
     Object::const_ptr grid_in =
@@ -201,6 +198,7 @@ bool DomainSurface::compute(const std::shared_ptr<BlockTask> &task) const
 
         if (!haveElementData && dm.empty()) {
             DataBase::ptr dout = data->clone();
+            dout->setMapping(haveElementData ? DataBase::Element : DataBase::Vertex);
             dout->setGrid(geo);
             updateMeta(dout);
             task->addObject(port, dout);
@@ -209,6 +207,7 @@ bool DomainSurface::compute(const std::shared_ptr<BlockTask> &task) const
 
         DataBase::ptr data_obj_out = remapData(data, dm, true);
         if (data_obj_out) {
+            data_obj_out->setMapping(haveElementData ? DataBase::Element : DataBase::Vertex);
             data_obj_out->setGrid(geo);
             data_obj_out->setMeta(data->meta());
             data_obj_out->copyAttributes(data);
@@ -402,9 +401,9 @@ void DomainSurface::renumberVertices(Coords::const_ptr coords, Indexed::ptr poly
         }
         mapped.clear();
 
-        const Scalar *xcoord = &coords->x()[0];
-        const Scalar *ycoord = &coords->y()[0];
-        const Scalar *zcoord = &coords->z()[0];
+        const Scalar *xcoord = coords->x().data();
+        const Scalar *ycoord = coords->y().data();
+        const Scalar *zcoord = coords->z().data();
         auto &px = poly->x();
         auto &py = poly->y();
         auto &pz = poly->z();
@@ -443,9 +442,9 @@ void DomainSurface::renumberVertices(Coords::const_ptr coords, Quads::ptr quad, 
         }
         mapped.clear();
 
-        const Scalar *xcoord = &coords->x()[0];
-        const Scalar *ycoord = &coords->y()[0];
-        const Scalar *zcoord = &coords->z()[0];
+        const Scalar *xcoord = coords->x().data();
+        const Scalar *ycoord = coords->y().data();
+        const Scalar *zcoord = coords->z().data();
         auto &px = quad->x();
         auto &py = quad->y();
         auto &pz = quad->z();
@@ -588,9 +587,9 @@ DomainSurface::Result<Polygons> DomainSurface::createSurface(vistle::Unstructure
     const bool showqua = getIntParameter("quad");
 
     const Index num_elem = m_grid_in->getNumElements();
-    const Index *el = &m_grid_in->el()[0];
-    const Index *cl = &m_grid_in->cl()[0];
-    const Byte *tl = &m_grid_in->tl()[0];
+    const Index *el = m_grid_in->el().data();
+    const Index *cl = m_grid_in->cl().data();
+    const Byte *tl = m_grid_in->tl().data();
 
     Polygons::ptr m_grid_out(new Polygons(0, 0, 0));
     result.surface = m_grid_out;

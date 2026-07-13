@@ -57,8 +57,72 @@ Vec<Scalar>::const_ptr Points::radius() const
 
 void Points::setRadius(Vec<Scalar>::const_ptr radius)
 {
-    assert(!radius || radius->check(std::cerr));
     d()->radius = radius;
+}
+
+std::pair<vistle::Vector3, vistle::Vector3> Points::getBounds() const
+{
+    auto rad = radius();
+    if (!rad) {
+        return Base::getBounds();
+    }
+
+    const Scalar *r = rad->x().data();
+
+    Vector3 min;
+    Vector3 max;
+    const auto numPoints = getNumPoints();
+
+    std::array<const Scalar *, 3> coords;
+    for (unsigned c = 0; c < 3; ++c) {
+        min[c] = std::numeric_limits<Scalar>::max();
+        max[c] = std::numeric_limits<Scalar>::lowest();
+        coords[c] = this->x(c).data();
+    }
+
+    for (Index i = 0; i < numPoints; ++i) {
+        for (unsigned c = 0; c < 3; ++c) {
+            if (coords[c][i] - r[i] < min[c])
+                min[c] = coords[c][i] - r[i];
+            if (coords[c][i] + r[i] > max[c])
+                max[c] = coords[c][i] + r[i];
+        }
+    }
+
+    return {min, max};
+}
+
+Index Points::getNumElements()
+{
+    return getNumPoints();
+}
+
+Index Points::getNumElements() const
+{
+    return getNumPoints();
+}
+
+Index Points::cellNumFaces(Index elem) const
+{
+    return 0;
+}
+
+Index Points::cellNumVertices(Index elem) const
+{
+    return 1;
+}
+
+std::vector<Index> Points::cellVertices(Index elem) const
+{
+    return std::vector<Index>(1, elem);
+}
+
+Vector3 Points::cellCenter(Index elem) const
+{
+    const Scalar *x = this->x().data();
+    const Scalar *y = this->y().data();
+    const Scalar *z = this->z().data();
+    return Vector3(x[elem], y[elem], z[elem]);
 }
 
 std::set<Object::const_ptr> Points::referencedObjects() const

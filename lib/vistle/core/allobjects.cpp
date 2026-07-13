@@ -1,3 +1,5 @@
+#include <viskores/cont/Initialize.h>
+
 // fewer files compile faster
 #include "object.h"
 #include "empty.h"
@@ -11,7 +13,6 @@
 #include "triangles.h"
 #include "quads.h"
 #include "polygons.h"
-#include "texture1d.h"
 #include "empty.h"
 #include "placeholder.h"
 #include "celltree.h"
@@ -33,21 +34,29 @@ namespace vistle {
 
 #define REGISTER_VEC_TYPE(t) \
     ObjectTypeRegistry::registerType<Vec<t, 1>>(Vec<t, 1>::type()); \
-    ObjectTypeRegistry::registerType<Vec<t, 1>>(Vec<t, 2>::type()); \
+    ObjectTypeRegistry::registerType<Vec<t, 2>>(Vec<t, 2>::type()); \
     ObjectTypeRegistry::registerType<Vec<t, 3>>(Vec<t, 3>::type());
 
 #define REGISTER_CELLTREE_TYPE(ct) ObjectTypeRegistry::registerType<ct>(ct::type());
 
-void registerTypes()
+void initializeTypes()
 {
-    static bool registered = false;
+    static std::atomic<bool> registered(false);
+    static std::mutex mutex;
     if (registered)
         return;
+
+    std::lock_guard<std::mutex> guard(mutex);
+    if (registered)
+        return;
+
     registered = true;
+
+    viskores::cont::Initialize();
+
     using namespace vistle;
     REGISTER_TYPE(Empty, Object::EMPTY);
     REGISTER_TYPE(PlaceHolder, Object::PLACEHOLDER);
-    REGISTER_TYPE(Texture1D, Object::TEXTURE1D);
     REGISTER_TYPE(Points, Object::POINTS);
     REGISTER_TYPE(Lines, Object::LINES);
     REGISTER_TYPE(Triangles, Object::TRIANGLES);

@@ -1,5 +1,6 @@
 A(Plugin, plugin);
 A(Species, species);
+A(DataSource, data_source);
 A(Variant, variant);
 A(ModelFile, model_file);
 A(ModelRetainSeconds, model_retain_seconds);
@@ -17,3 +18,6 @@ A(ApproximateDepth, approximate_depth);
 A(RhrConfig, rhr_config);
 A(Sender, sender);
 A(TransformName, transformation_name);
+A(DepthOnly, depth_only);
+A(AnimationFill, animation_fill);
+A(DatasetName, dataset_name);

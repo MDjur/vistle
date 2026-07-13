@@ -34,9 +34,6 @@ SplitPolyhedra::SplitPolyhedra(const std::string &name, int moduleID, mpi::commu
     V_ENUM_SET_CHOICES(m_mode, Mode);
 }
 
-SplitPolyhedra::~SplitPolyhedra()
-{}
-
 template<typename T>
 struct R {
     R(const T *begin, const T *end): m_begin(begin), m_end(end) {}
@@ -78,6 +75,7 @@ bool SplitPolyhedra::compute()
         auto split = splitContainerObject(in);
         if (grid) {
             if (split.geometry && grid->getHandle() != split.geometry->getHandle()) {
+                std::cerr << "differing grids: expecting " << *grid << ", but got " << *split.geometry << std::endl;
                 sendError("all inputs must have the same grid");
                 return true;
             }
@@ -110,12 +108,13 @@ bool SplitPolyhedra::compute()
         return true;
     }
 
-    UnstructuredGrid::ptr simple;
-    std::vector<Index> elementMapping;
-    if (auto entry = m_grids.getOrLock(grid->getName(), simple)) {
-        const Index *iel = &grid->el()[0];
-        const Index *icl = &grid->cl()[0];
-        const Byte *itl = &grid->tl()[0];
+    Result result;
+    auto &simple = result.simple;
+    auto &elementMapping = result.elementMapping;
+    if (auto entry = m_grids.getOrLock(grid->getName(), result)) {
+        const Index *iel = grid->el().data();
+        const Index *icl = grid->cl().data();
+        const Byte *itl = grid->tl().data();
         const Index nelem = grid->getNumElements();
         simple = std::make_shared<UnstructuredGrid>(0, 0, 0);
         simple->d()->x[0] = grid->d()->x[0];
@@ -145,6 +144,8 @@ bool SplitPolyhedra::compute()
         };
 
         auto addTetrasForFaceAndVertex = [&nSimpleCreated, &addElem, &ocl](const auto &face, Index V, Index elem) {
+            if (face.size() < 3)
+                return;
             auto minit = std::min_element(face.begin(), face.end());
             auto next = minit + 1 == face.end() ? face.begin() : minit + 1;
             auto prev = minit == face.begin() ? face.end() - 1 : minit - 1;
@@ -198,6 +199,12 @@ bool SplitPolyhedra::compute()
                             facebegin = InvalidIndex;
                         }
                     }
+                }
+                if (first != InvalidIndex) {
+                    // unterminated face
+                    ++nBadSplit;
+                    std::cerr << "unterminated face in element " << elem << ", skipping" << std::endl;
+                    continue;
                 }
                 assert(first == InvalidIndex);
                 assert(facebegin == InvalidIndex);
@@ -453,7 +460,7 @@ bool SplitPolyhedra::compute()
         if (nBadSplit > 0) {
             std::ostringstream oss;
             oss << nBadSplit << " polyhedra could not be split properly: consider using SplitToTetrahedra mode";
-            sendWarning(oss.str());
+            sendError(oss.str());
         }
 
         if (simple) {
@@ -461,8 +468,9 @@ bool SplitPolyhedra::compute()
             updateMeta(simple);
         }
 
-        m_grids.storeAndUnlock(entry, simple);
+        m_grids.storeAndUnlock(entry, result);
     }
+
 
     for (unsigned i = 0; i < NumPorts; ++i) {
         if (!m_outPorts[i]->isConnected())
@@ -470,8 +478,9 @@ bool SplitPolyhedra::compute()
 
         if (data[i]) {
             DataBase::ptr ndata;
-            if (perElement) {
+            if (perElement && data[i]->guessMapping() == DataBase::Element) {
                 ndata = data[i]->cloneType();
+                ndata->copyAttributes(data[i]);
                 ndata->setSize(elementMapping.size());
                 for (Index e = 0; e < elementMapping.size(); ++e) {
                     ndata->copyEntry(e, data[i], elementMapping[e]);

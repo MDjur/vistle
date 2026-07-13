@@ -1,6 +1,20 @@
 #include "vtkm_module.h"
-#include "convert.h"
+
+#include <boost/fusion/sequence/io/out.hpp>
 #include <sstream>
+
+#include <viskores/cont/Error.h>
+#include <viskores/cont/ErrorBadAllocation.h>
+#include <viskores/cont/ErrorBadDevice.h>
+#include <viskores/cont/ErrorBadType.h>
+#include <viskores/cont/ErrorBadValue.h>
+#include <viskores/cont/ErrorExecution.h>
+#include <viskores/cont/ErrorFilterExecution.h>
+#include <viskores/cont/ErrorInternal.h>
+
+
+#include "convert.h"
+
 
 using namespace vistle;
 
@@ -29,11 +43,10 @@ VtkmModule::VtkmModule(const std::string &name, int moduleID, mpi::communicator 
         }
     }
 
-    m_printObjectInfo = addIntParameter("_print_object_info", "print object info", false, Parameter::Boolean);
+    m_printObjectInfo =
+        addIntParameter("_print_object_info", "print information on generated data objects for debug purposes", false,
+                        Parameter::Boolean);
 }
-
-VtkmModule::~VtkmModule()
-{}
 
 std::string VtkmModule::getFieldName(int i, bool output) const
 {
@@ -126,13 +139,11 @@ Object::const_ptr VtkmModule::prepareOutputGrid(const viskores::cont::DataSet &d
                                                 const Object::const_ptr &inputGrid) const
 {
     auto outputGrid = vtkmGetGeometry(dataset);
-    if (!outputGrid) {
-        sendError("An error occurred while transforming the filter output grid to a Vistle object.");
-        return nullptr;
+    if (outputGrid) {
+        updateMeta(outputGrid);
+        outputGrid->copyAttributes(inputGrid);
     }
 
-    updateMeta(outputGrid);
-    outputGrid->copyAttributes(inputGrid);
     return outputGrid;
 }
 
@@ -143,7 +154,9 @@ DataBase::ptr VtkmModule::prepareOutputField(const viskores::cont::DataSet &data
     if (auto mapped = vtkmGetField(dataset, fieldName)) {
         std::cerr << "mapped data: " << *mapped << std::endl;
         updateMeta(mapped);
-        mapped->copyAttributes(inputField, false /* do not replace existing attributes and retain *mapping* */);
+        auto mapping = mapped->mapping();
+        mapped->copyAttributes(inputField);
+        mapped->setMapping(mapping);
         if (outputGrid)
             mapped->setGrid(outputGrid);
         return mapped;
@@ -203,35 +216,34 @@ bool VtkmModule::compute(const std::shared_ptr<BlockTask> &task) const
     bool useInputData =
         m_mappedDataHandling != MappedDataHandling::Discard && m_mappedDataHandling != MappedDataHandling::Generate;
     auto activeField = useInputData ? fieldNames[0] : "";
+
+    if (printInfo) {
+        std::stringstream str;
+        str << "<pre>Input ";
+        inputDataset.PrintSummary(str);
+        str << "</pre>" << std::endl;
+        auto msg = str.str();
+        std::cout << msg << std::endl;
+        //sendInfo("%s", msg.c_str());
+    }
+
     if (m_mappedDataHandling != MappedDataHandling::Require || inputDataset.HasField(activeField)) {
-        auto filter = setUpFilter();
-        if (inputDataset.HasField(activeField)) {
-            filter->SetActiveField(activeField);
-            /*
+        if (auto filter = setUpFilter()) {
+            if (inputDataset.HasField(activeField)) {
+                filter->SetActiveField(activeField);
+                /*
                 By default, Viskores names output fields the same as input fields which causes problems
-                if the input mapping is different from the output mapping, i.e., when converting 
-                a point field to a cell field or vice versa. To avoid having a point and a 
-                cell field of the same name in the resulting dataset, which leads to conflicts, e.g., 
+                if the input mapping is different from the output mapping, i.e., when converting
+                a point field to a cell field or vice versa. To avoid having a point and a
+                cell field of the same name in the resulting dataset, which leads to conflicts, e.g.,
                 when calling Viskores's GetField() method, we rename the output field here.
             */
-        }
-        filter->SetOutputFieldName(getFieldName(0, true));
-        filter->SetFieldsToPass("", viskores::cont::Field::Association::Any,
-                                viskores::filter::FieldSelection::Mode::All);
-        outputDataset = filter->Execute(inputDataset);
-        if (printInfo) {
-            {
-                std::stringstream str;
-                str << "<pre>Input ";
-                inputDataset.PrintSummary(str);
-                inputDataset.PrintSummary(std::cout);
-                str << "</pre>" << std::endl;
-                auto msg = str.str();
-                std::cout << msg << std::endl;
-                //sendInfo("%s", msg.c_str());
             }
+            filter->SetOutputFieldName(getFieldName(0, true));
+            filter->SetFieldsToPass("", viskores::cont::Field::Association::Any,
+                                    viskores::filter::FieldSelection::Mode::All);
 
-            {
+            if (printInfo) {
                 std::stringstream str;
                 str << "Filter: " << typeid(decltype(*filter)).name() << std::endl;
                 auto msg = str.str();
@@ -239,7 +251,22 @@ bool VtkmModule::compute(const std::shared_ptr<BlockTask> &task) const
                 //sendInfo("%s", msg.c_str());
             }
 
-            {
+            if (!tryToExecuteFilter(filter, inputDataset, outputDataset))
+                return true;
+
+            if (printInfo) {
+                std::stringstream str;
+                str << "<pre>Output ";
+                outputDataset.PrintSummary(str);
+                str << "</pre>" << std::endl;
+                auto msg = str.str();
+                std::cout << msg << std::endl;
+                //sendInfo("%s", msg.c_str());
+            }
+        } else {
+            outputDataset = inputDataset;
+
+            if (printInfo) {
                 std::stringstream str;
                 str << "<pre>Output ";
                 outputDataset.PrintSummary(str);
@@ -253,6 +280,10 @@ bool VtkmModule::compute(const std::shared_ptr<BlockTask> &task) const
 
     // ... transform filter output, i.e., grid and data fields, to Vistle objects ...
     auto outputGrid = prepareOutputGrid(outputDataset, inputGrid);
+    if (!outputGrid) {
+        return true;
+    }
+
     for (std::size_t i = 0; i < inputFields.size(); ++i) {
         DataBase::ptr outputField;
         if (!m_outputPorts[i]->isConnected())
@@ -287,4 +318,74 @@ bool VtkmModule::isValid(const ModuleStatusPtr &status) const
         sendText(status->messageType(), status->message());
 
     return status->continueExecution();
+}
+
+bool VtkmModule::tryToExecuteFilter(const std::unique_ptr<viskores::filter::Filter> &filter,
+                                    const viskores::cont::DataSet &inputDataset,
+                                    viskores::cont::DataSet &outputDataset) const
+{
+    std::string kind, description, message, backtrace;
+
+    try {
+        try {
+            outputDataset = filter->Execute(inputDataset);
+            return true;
+        } catch (const viskores::cont::ErrorBadAllocation &error) {
+            kind = "memory allocation error";
+            description = "A memory allocation error occurred while executing the filter";
+            throw;
+        } catch (const viskores::cont::ErrorBadDevice &error) {
+            kind = "operation not supported by execution device";
+            description = "The filter attempted to perform an operation that is not supported by the execution device";
+            throw;
+        } catch (const viskores::cont::ErrorBadType &error) {
+            kind = "unsupported data type";
+            description = "An unsupported data type was encountered while executing the filter";
+            throw;
+        } catch (const viskores::cont::ErrorBadValue &error) {
+            kind = "unsupported data value";
+            description = "An invalid value was encountered while executing the filter";
+            throw;
+        } catch (const viskores::cont::ErrorExecution &error) {
+            kind = "execution environment error";
+            description = "An error occurred in the execution environment while executing the filter";
+            throw;
+        } catch (const viskores::cont::ErrorFilterExecution &error) {
+            kind = "filter setup error";
+            description = "The filter has not been set up correctly";
+            throw;
+        } catch (const viskores::cont::ErrorInternal &error) {
+            kind = "internal error";
+            description = "An internal error occurred while executing the filter, indicating a bug in Viskores";
+            throw;
+        }
+    } catch (const viskores::cont::Error &error) {
+        if (kind.empty())
+            kind = "unknown error";
+        kind = "Viskores " + kind;
+        message = error.GetMessage();
+        backtrace = error.GetStackTrace();
+    } catch (std::exception &error) {
+        kind = "standard exception ";
+        kind += typeid(error).name();
+        message = error.what();
+    } catch (...) {
+        kind = "unknown exception";
+    }
+
+    std::stringstream msg;
+    msg << "Execution of a Viskores filter failed with a " << kind << " exception";
+    if (!description.empty())
+        msg << " (" << description << ")";
+    if (!message.empty())
+        msg << ": " << message;
+    sendError(msg.str());
+
+    if (!backtrace.empty()) {
+        msg << "\nBacktrace:\n" << backtrace;
+    }
+
+    std::cerr << msg.str() << std::endl;
+
+    return false;
 }

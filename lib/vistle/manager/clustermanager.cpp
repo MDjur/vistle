@@ -21,6 +21,7 @@
 #include <vistle/core/messagepayload.h>
 #include <vistle/core/messagequeue.h>
 #include <vistle/core/messagerouter.h>
+#include <vistle/core/message/colormap.h>
 #include <vistle/core/object.h>
 #include <vistle/core/parameter.h>
 #include <vistle/core/shm.h>
@@ -88,12 +89,14 @@ void ClusterManager::Module::block(const message::Message &msg) const
 #ifdef DEBUG
     std::cerr << "BLOCK: " << msg << std::endl;
 #endif
+    std::lock_guard<std::mutex> lock(messageMutex);
     blocked = true;
-    blockers.emplace_back(message::Buffer(msg));
+    blockers.emplace_back(msg);
 }
 
 void ClusterManager::Module::unblock(const message::Message &msg) const
 {
+    std::lock_guard<std::mutex> lock(messageMutex);
     assert(blocked);
     assert(!blockers.empty());
 
@@ -139,7 +142,7 @@ void ClusterManager::Module::unblock(const message::Message &msg) const
             }
         } else {
             const auto &uuid = blockers.front().uuid();
-            while (blockedMessages.front().buf.uuid() != uuid) {
+            while (!blockedMessages.empty() && blockedMessages.front().buf.uuid() != uuid) {
                 auto &mpl = blockedMessages.front();
                 assert((mpl.buf.payloadSize() == 0 && !mpl.payload) || (mpl.buf.payloadSize() > 0 && mpl.payload));
                 mpl.payload.ref();
@@ -183,6 +186,7 @@ bool ClusterManager::Module::send(const message::Message &msg, const MessagePayl
     } else {
         buf.setPayloadName(std::string());
     }
+    std::lock_guard<std::mutex> lock(messageMutex);
     if (blocked) {
         if (msg.payloadSize() > 0)
             blockedMessages.emplace_back(buf, payload);
@@ -199,6 +203,7 @@ bool ClusterManager::Module::send(const message::Message &msg, const MessagePayl
 
 bool ClusterManager::Module::update() const
 {
+    std::lock_guard<std::mutex> lock(messageMutex);
     if (sendQueue)
         return sendQueue->progress();
     return false;
@@ -438,6 +443,7 @@ bool ClusterManager::dispatch(bool &received)
         // process messages that have been delayed because of a previous barrier
         auto &incoming = mod.incomingMessages;
         while (!incoming.empty()) {
+            received = true;
             if (!Communicator::the().handleMessage(incoming.front().buf, incoming.front().payload))
                 done = true;
             incoming.pop_front();
@@ -451,6 +457,7 @@ bool ClusterManager::dispatch(bool &received)
         std::swap(m_incomingMessages, incoming);
     }
     while (!incoming.empty()) {
+        received = true;
         int sender = incoming.front().buf.senderId();
         bool barrierReached = m_reachedSet.find(sender) != m_reachedSet.end();
         if (!barrierReached) {
@@ -477,13 +484,8 @@ bool ClusterManager::dispatch(bool &received)
             mod.second.update();
     }
 
-    if (m_quitFlag) {
-        if (numRunning() == 0)
-            return false;
-
-#if 0
-      CERR << numRunning() << " modules still running..." << std::endl;
-#endif
+    if (quitOk()) {
+        return false;
     }
 
     return !done;
@@ -685,16 +687,28 @@ bool ClusterManager::handle(const message::Buffer &message, const MessagePayload
             ident.setNumRanks(m_size);
             ident.setPid(getpid());
             ident.computeMac();
-            sendHub(ident);
+
+            AddHub::Payload payload;
+            payload.rankNames = Communicator::the().m_rankNames;
+            payload.rankAddresses = Communicator::the().m_rankAddresses;
+            payload.rankDataPorts = Communicator::the().m_rankDataPorts;
+            MessagePayload pl(message::addPayload(ident, payload));
+            sendHub(ident, pl);
         }
         break;
     }
 
     case message::ADDHUB: {
         const auto &addhub = message.as<message::AddHub>();
+        buffer data(payload->begin(), payload->end());
+        auto apl = getPayload<AddHub::Payload>(data);
         if (addhub.id() == hubId()) {
             scanModules(Communicator::the().m_vistleRoot, Communicator::the().m_buildType);
+        } else {
+            // establish direct connection between data managers
+            Communicator::the().dataManager().addHub(addhub, apl);
         }
+        Communicator::the().dataManager().addHub(addhub, apl);
         break;
     }
 
@@ -778,6 +792,18 @@ bool ClusterManager::handle(const message::Buffer &message, const MessagePayload
     case message::IDLE: {
         const message::Idle &idle = message.as<Idle>();
         result = handlePriv(idle);
+        break;
+    }
+
+    case message::COLORMAP: {
+        const message::Colormap &m = message.as<Colormap>();
+        result = handlePriv(m, payload);
+        break;
+    }
+
+    case message::REMOVECOLORMAP: {
+        const message::RemoveColormap &m = message.as<RemoveColormap>();
+        result = handlePriv(m);
         break;
     }
 
@@ -977,6 +1003,16 @@ bool ClusterManager::handlePriv(const message::Spawn &spawn)
 
     message::SpawnPrepared prep(spawn);
 
+    auto handleFail = [&]() {
+        // synthesize ModuleExit for module that has failed to start
+        message::ModuleExit m(true);
+        m.setSenderId(newId);
+        m_stateTracker.handle(m, nullptr);
+        if (getRank() == 0)
+            return sendHub(m);
+        return true;
+    };
+
     std::string pluginpath;
     bool loadModulePlugin = spawn.asPlugin();
     if (loadModulePlugin) {
@@ -994,6 +1030,7 @@ bool ClusterManager::handlePriv(const message::Spawn &spawn)
         auto it = avail.find(key);
         if (it == avail.end()) {
             CERR << "did not find module " << name << std::endl;
+            return handleFail();
         } else {
             auto &m = it->second;
             if (pluginpath.empty())
@@ -1048,14 +1085,7 @@ bool ClusterManager::handlePriv(const message::Spawn &spawn)
                 if (it != m_runningMap.end()) {
                     m_runningMap.erase(it);
                 }
-
-                // synthesize ModuleExit for module that has failed to start
-                message::ModuleExit m;
-                m.setSenderId(newId);
-                m_stateTracker.handle(m, nullptr);
-                if (getRank() == 0)
-                    sendHub(m);
-                return true;
+                return handleFail();
             }
         }
     } else {
@@ -1225,7 +1255,9 @@ bool ClusterManager::handlePriv(const message::Execute &exec)
     assert(exec.getModule() >= Id::ModuleBase);
     RunningMap::iterator i = m_runningMap.find(exec.getModule());
     if (i == m_runningMap.end()) {
-        CERR << "did not find module to be executed: " << exec.getModule() << std::endl;
+        if (isLocal(exec.getModule())) {
+            CERR << "did not find module to be executed: " << exec.getModule() << std::endl;
+        }
         return true;
     }
 
@@ -1237,7 +1269,8 @@ bool ClusterManager::handlePriv(const message::Execute &exec)
         break;
     }
     case message::Execute::Prepare: {
-        CERR << "sending prepare to " << exec.getModule() << ", checking for execution" << std::endl;
+        CERR << "sending prepare to " << exec.getModule() << ", checking for execution: prepared=" << mod.prepared
+             << ", reduced=" << mod.reduced << std::endl;
         assert(!mod.prepared);
         assert(mod.reduced);
         mod.prepared = true;
@@ -1247,7 +1280,8 @@ bool ClusterManager::handlePriv(const message::Execute &exec)
         break;
     }
     case message::Execute::Reduce: {
-        CERR << "sending reduce to " << exec.getModule() << std::endl;
+        CERR << "sending reduce to " << exec.getModule() << ": prepared=" << mod.prepared << ", reduced=" << mod.reduced
+             << std::endl;
         assert(mod.prepared);
         assert(!mod.reduced);
         mod.prepared = false;
@@ -1261,7 +1295,8 @@ bool ClusterManager::handlePriv(const message::Execute &exec)
             mod.prepared = false;
             mod.reduced = true;
         } else if (Communicator::the().getRank() == 0) {
-            CERR << "non-broadcast Execute: " << exec << std::endl;
+            CERR << "non-broadcast Execute: " << exec << ": prepared=" << mod.prepared << ", reduced=" << mod.reduced
+                 << std::endl;
             if (mod.ranksStarted > 0) {
                 mod.delay(exec);
             } else {
@@ -1436,6 +1471,11 @@ bool ClusterManager::addObjectDestination(const message::AddObject &addObj, Obje
 
         auto it = m_stateTracker.runningMap.find(destId);
         if (it == m_stateTracker.runningMap.end()) {
+            if (m_stateTracker.quitMap.find(destId) != m_stateTracker.quitMap.end()) {
+                CERR << "port connection to module " << destId << ":" << destPort->getName() << ", which has crashed"
+                     << std::endl;
+                continue;
+            }
             CERR << "port connection to module " << destId << ":" << destPort->getName() << ", which is not running"
                  << std::endl;
             assert("port connection to module that is not running" == 0);
@@ -1457,7 +1497,7 @@ bool ClusterManager::addObjectDestination(const message::AddObject &addObj, Obje
 
         bool broadcast = false;
         if (destMod.objectPolicy == message::ObjectReceivePolicy::Local) {
-            CERR << "LOCAL object add at " << destId << ": " << addObj2.objectName() << std::endl;
+            //CERR << "LOCAL object add at " << destId << ": " << addObj2.objectName() << std::endl;
             if (!sendMessage(destId, addObj2))
                 return false;
             portManager().addObject(destPort);
@@ -1465,7 +1505,7 @@ bool ClusterManager::addObjectDestination(const message::AddObject &addObj, Obje
             if (!checkExecuteObject(destId))
                 return false;
         } else {
-            CERR << "BROADCAST object add at " << destId << ": " << addObj2.objectName() << std::endl;
+            //CERR << "BROADCAST object add at " << destId << ": " << addObj2.objectName() << std::endl;
             broadcast = true;
             if (!Communicator::the().broadcastAndHandleMessage(addObj2))
                 return false;
@@ -1587,7 +1627,7 @@ bool ClusterManager::checkExecuteObject(int destId)
             return true;
         }
     }
-    CERR << "checkExecuteObject " << destId << ": " << numconn << " connections" << std::endl;
+    //CERR << "checkExecuteObject " << destId << ": " << numconn << " connections" << std::endl;
     if (numconn == 0)
         return true;
     for (const auto input: portManager().getConnectedInputPorts(destId)) {
@@ -2024,12 +2064,12 @@ bool ClusterManager::handlePriv(const message::Barrier &barrier)
 
 bool ClusterManager::handlePriv(const message::BarrierReached &barrReached)
 {
-    assert(m_barrierActive);
 #ifdef BARRIER_DEBUG
     auto info = m_stateTracker.barrierInfo(barrReached.uuid());
     CERR << "BarrierReached [barrier " << barrReached.uuid() << ", module " << barrReached.senderId() << ":, " << info
          << "]" << std::endl;
 #endif
+    assert(m_barrierActive || m_stateTracker.getNumRunning() == 0);
     if (barrReached.uuid() != m_barrierUuid) {
         CERR << "BARRIER: BarrierReached message " << barrReached << " ("
              << m_stateTracker.barrierInfo(barrReached.uuid()) << ") with wrong uuid, expected " << m_barrierUuid
@@ -2077,6 +2117,16 @@ bool ClusterManager::handlePriv(const message::ItemInfo &info, const MessagePayl
     } else {
         sendHub(info, payload);
     }
+    return true;
+}
+
+bool ClusterManager::handlePriv(const message::Colormap &cm, const MessagePayload &payload)
+{
+    return true;
+}
+
+bool ClusterManager::handlePriv(const message::RemoveColormap &rcm)
+{
     return true;
 }
 
@@ -2160,7 +2210,7 @@ bool ClusterManager::quit()
 
     m_quitFlag = true;
 
-    return numRunning() == 0;
+    return quitOk();
 }
 
 bool ClusterManager::quitOk() const
@@ -2264,21 +2314,27 @@ bool ClusterManager::scanModules(const std::string &prefix, const std::string &b
 #endif
 #endif
 
-    // module aliases
-    config::File modules("modules");
-    for (auto &alias: modules.entries("alias")) {
-        auto e = modules.value<std::string>("alias", alias)->value();
-        AvailableModule::Key key(hubId(), e);
-        auto it = m_localModules.find(key);
-        if (it == m_localModules.end()) {
-            CERR << "alias " << alias << " -> " << e << " not found" << std::endl;
-            continue;
-        }
+#if !defined(MODULE_THREAD)
+    if (getRank() == 0) {
+#endif
+        // module aliases
+        config::File modules("modules");
+        for (auto &alias: modules.entries("alias")) {
+            auto e = modules.value<std::string>("alias", alias)->value();
+            AvailableModule::Key key(hubId(), e);
+            auto it = m_localModules.find(key);
+            if (it == m_localModules.end()) {
+                CERR << "alias " << alias << " -> " << e << " not found" << std::endl;
+                continue;
+            }
 
-        AvailableModule::Key keya(hubId(), alias);
-        m_localModules[keya] =
-            AvailableModule{hubId(), alias, it->second.path(), it->second.category(), it->second.description()};
+            AvailableModule::Key keya(hubId(), alias);
+            m_localModules[keya] =
+                AvailableModule{hubId(), alias, it->second.path(), it->second.category(), it->second.description()};
+        }
+#if !defined(MODULE_THREAD)
     }
+#endif
 
     if (getRank() == 0) {
         for (auto &p: m_localModules) {

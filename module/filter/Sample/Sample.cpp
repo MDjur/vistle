@@ -5,12 +5,6 @@ using namespace vistle;
 
 MODULE_MAIN(Sample)
 
-DEFINE_ENUM_WITH_STRING_CONVERSIONS(InterpolationMode,
-                                    (First) // value of first vertex
-                                    (Mean) // mean value of all vertices
-                                    (Nearest) // value of nearest vertex
-                                    (Linear) // barycentric/multilinear interpolation
-)
 DEFINE_ENUM_WITH_STRING_CONVERSIONS(ValueOutside, (NaN)(Zero)(userDefined))
 DEFINE_ENUM_WITH_STRING_CONVERSIONS(MultiHits, (Any)(Average))
 
@@ -24,20 +18,20 @@ Sample::Sample(const std::string &name, int moduleID, mpi::communicator comm): M
 
     m_out = createOutputPort("data_out", "data sampled to target grid");
 
-    m_mode = addIntParameter("mode", "interpolation mode", Linear, Parameter::Choice);
-    m_createCelltree = addIntParameter("create_celltree", "create celltree", 0, Parameter::Boolean);
-    m_valOutside = addIntParameter("value_outside", "value to be used if target is outside source domain", Linear,
-                                   Parameter::Choice);
-    m_userDef = addFloatParameter("user_defined_value", "user defined value if target outside source domain", 1.0);
-    m_hits = addIntParameter("mulit_hits", "handling if multiple interpolatied values found for one target point ",
-                             Linear, Parameter::Choice);
-    V_ENUM_SET_CHOICES(m_mode, InterpolationMode);
+    m_mode = addIntParameter("mode", "interpolation mode", vistle::GridInterface::Linear, Parameter::Choice);
+    V_ENUM_SET_CHOICES_SCOPE(m_mode, InterpolationMode, vistle::GridInterface);
+    m_createCelltree = addIntParameter("create_celltree", "create celltree for accelerated cell search", m_useCelltree,
+                                       Parameter::Boolean);
+
+    m_valOutside =
+        addIntParameter("value_outside", "value to be used if target is outside source domain", NaN, Parameter::Choice);
     V_ENUM_SET_CHOICES(m_valOutside, ValueOutside);
+    m_userDef = addFloatParameter("user_defined_value", "user defined value if target outside source domain", 1.0);
+
+    m_hits = addIntParameter("multi_hits", "handling if multiple interpolated values found for one target point",
+                             Average, Parameter::Choice);
     V_ENUM_SET_CHOICES(m_hits, MultiHits);
 }
-
-Sample::~Sample()
-{}
 
 int Sample::SampleToGrid(const vistle::GeometryInterface *target, vistle::DataBase::const_ptr inData,
                          vistle::DataBase::ptr &sampled)
@@ -55,7 +49,7 @@ int Sample::SampleToGrid(const vistle::GeometryInterface *target, vistle::DataBa
         return found;
     }
 
-    const Scalar *data = &scal->x()[0];
+    const Scalar *data = scal->x().data();
 
     Index numVert = target->getNumVertices();
     Vec<Scalar>::ptr dataOut(new Vec<Scalar>(numVert));
@@ -66,12 +60,12 @@ int Sample::SampleToGrid(const vistle::GeometryInterface *target, vistle::DataBa
         Index cellIdxIn =
             inGrid->findCell(v, InvalidIndex, m_useCelltree ? GridInterface::NoFlags : GridInterface::NoCelltree);
         if (cellIdxIn != InvalidIndex) {
-            GridInterface::Interpolator interp = inGrid->getInterpolator(cellIdxIn, v, DataBase::Vertex, mode);
+            GridInterface::Interpolator interp = inGrid->getInterpolator(cellIdxIn, v, DataBase::Vertex, m_modeVal);
             Scalar p = interp(data);
             ptrOnData[i] = p;
             found = 1;
         } else {
-            ptrOnData[i] = NO_VALUE;
+            ptrOnData[i] = NAN;
         }
     }
     sampled = DataBase::as(Object::ptr(dataOut));
@@ -79,19 +73,21 @@ int Sample::SampleToGrid(const vistle::GeometryInterface *target, vistle::DataBa
     return found;
 }
 
+bool Sample::prepare()
+{
+    m_useCelltree = m_createCelltree->getValue() != 0;
+    m_modeVal = (GridInterface::InterpolationMode)m_mode->getValue();
+    return true;
+}
+
 bool Sample::reduce(int timestep)
 {
-    mode = (GridInterface::InterpolationMode)m_mode->getValue();
-
     float valOut = 0.0;
     if (m_valOutside->getValue() == NaN) {
         valOut = NAN;
     } else if (m_valOutside->getValue() == userDefined) {
-        if (m_userDef->getValue())
-            valOut = m_userDef->getValue();
+        valOut = m_userDef->getValue();
     }
-    if (m_createCelltree->getValue())
-        m_useCelltree = true;
     int nProcs = 1;
     if (comm().size() > 0)
         nProcs = comm().size();
@@ -157,10 +153,10 @@ bool Sample::reduce(int timestep)
                         std::vector<int> numHits(geo->getNumVertices(), 0);
                         for (auto elem: sampledDataList) {
                             auto locDat = Vec<Scalar, 1>::as(elem);
-                            auto locDatVec = &locDat->x()[0];
+                            auto locDatVec = locDat->x().data();
 
                             for (Index bIdx = 0; bIdx < locDat->getSize(); ++bIdx) {
-                                if (locDatVec[bIdx] != NO_VALUE) {
+                                if (!std::isnan(locDatVec[bIdx])) {
                                     numHits[bIdx] += 1;
                                     globDatVec[bIdx] += locDatVec[bIdx];
                                 }
@@ -186,10 +182,10 @@ bool Sample::reduce(int timestep)
                     if (!sampledDataList.empty()) {
                         for (auto elem: sampledDataList) {
                             auto locDat = Vec<Scalar, 1>::as(elem);
-                            auto locDatVec = &locDat->x()[0];
+                            auto locDatVec = locDat->x().data();
 
                             for (Index bIdx = 0; bIdx < locDat->getSize(); ++bIdx) {
-                                if (locDatVec[bIdx] != NO_VALUE) {
+                                if (!std::isnan(locDatVec[bIdx])) {
                                     globDatVec[bIdx] = locDatVec[bIdx];
                                 }
                             }
@@ -202,7 +198,7 @@ bool Sample::reduce(int timestep)
                 outData->setBlock(blockIdx.at(n));
                 outData->setMapping(DataBase::Vertex);
                 outData->setGrid(outGrid);
-                outData->addAttribute(attribute::Species, "scalar");
+                outData->describe("scalar", id());
                 updateMeta(outData);
                 addObject(m_out, outData);
             } else {
@@ -231,7 +227,7 @@ bool Sample::reduce(int timestep)
 
 bool Sample::compute(const std::shared_ptr<vistle::BlockTask> &task) const
 {
-    if (m_createCelltree->getValue()) {
+    if (m_useCelltree) {
         Object::const_ptr obj = task->expect<Object>("data_in");
         if (!obj)
             return true;

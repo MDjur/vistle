@@ -66,8 +66,8 @@ QAction *DataFlowView::addToToolBar(QToolBar *toolbar, QAction *before)
     for (int i = 0; i < m_numLayers; ++i) {
         m_visibleLayer->addItem(QString("Layer %1").arg(i));
     }
-    m_visibleLayer->setCurrentIndex(2);
-    emit visibleLayerChanged(0);
+    m_visibleLayer->setCurrentIndex(1);
+    emit visibleLayerChanged(-1);
 
     connect(m_visibleLayer, QOverload<int>::of(&QComboBox::activated), [this](int idx) {
         if (idx < 0) {
@@ -368,7 +368,7 @@ void DataFlowView::execModules()
 {
     auto selection = selectedModules();
     if (selection.empty()) {
-        emit executeDataFlow();
+        emit updateDataFlow();
     } else {
         for (auto m: selection)
             m->execModule();
@@ -536,14 +536,10 @@ void DataFlowView::keyPressEvent(QKeyEvent *event)
     for (auto &mod: selectedModules()) {
         if (event->key() == Qt::Key_Delete) {
             // Delete the selected modules
-            for (auto &mod: selectedModules()) {
-                mod->deleteModule();
-            }
+            mod->deleteModule();
         } else if (event->key() == Qt::Key_Return || event->key() == Qt::Key_Enter) {
             // Execute the selected module
-            for (auto &mod: selectedModules()) {
-                mod->execModule();
-            }
+            mod->execModule();
         }
     }
 

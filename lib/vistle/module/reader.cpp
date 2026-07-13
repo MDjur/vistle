@@ -1,5 +1,8 @@
 #include "reader.h"
+#include <vistle/util/profile.h>
 #include <vistle/util/threadname.h>
+#include <mutex>
+#define PROF_CTX(s) (std::to_string(m_id) + ":" + m_name + ": " + s).c_str()
 
 namespace vistle {
 
@@ -10,7 +13,7 @@ Reader::Reader(const std::string &name, const int moduleID, mpi::communicator co
     m_first = addIntParameter("first_step", "first timestep to read", 0);
     setParameterRange(m_first, Integer(0), std::numeric_limits<Integer>::max());
 
-    m_last = addIntParameter("last_step", "last timestep to read (-1: last)", -1);
+    m_last = addIntParameter("last_step", "last timestep to read (-1: last available)", -1);
     setParameterRange(m_last, Integer(-1), std::numeric_limits<Integer>::max());
 
     m_increment = addIntParameter("step_increment", "number of steps to increment", 1);
@@ -125,6 +128,11 @@ int Reader::numPartitions() const
     return m_numPartitions;
 }
 
+int Reader::numTimesteps() const
+{
+    return m_numTimesteps;
+}
+
 size_t Reader::waitForReaders(size_t maxRunning, bool &result)
 {
     while (m_tokens.size() > maxRunning) {
@@ -149,13 +157,14 @@ size_t Reader::waitForReaders(size_t maxRunning, bool &result)
 bool Reader::readTimestep(std::shared_ptr<Token> &prev, const ReaderProperties &prop, int timestep, int step)
 {
     if (!prepareTimestep(timestep)) {
-        sendInfo("error preparing timestep %d", timestep);
+        sendError("error preparing timestep %d", timestep);
         return false;
     }
 
     bool result = true;
     bool collective = m_collectiveIo == Collective || (timestep < 0 && m_collectiveIo == CollectiveConstant);
     bool partitioned = m_handlePartitions == Partition || (timestep >= 0 && m_handlePartitions == PartitionTimesteps);
+    bool serial = m_parallel == Serial || prop.concurrency == 1;
     std::shared_ptr<mpi::communicator> rest_comm, full_comm;
     if (collective) {
         bool have_rest = prop.numpart % size() != 0;
@@ -184,9 +193,9 @@ bool Reader::readTimestep(std::shared_ptr<Token> &prev, const ReaderProperties &
                     token->m_comm = rest_comm;
                 }
             }
-            if (m_parallel == Serial) {
+            if (serial) {
                 if (!read(*token, timestep, p)) {
-                    sendInfo("error reading time data %d on partition %d", timestep, p);
+                    sendError("error reading time data %d on partition %d", timestep, p);
                     result = false;
                     break;
                 }
@@ -201,8 +210,9 @@ bool Reader::readTimestep(std::shared_ptr<Token> &prev, const ReaderProperties &
                 auto tname = std::to_string(id()) + "r" + std::to_string(m_tokenCount) + ":" + name();
                 token->m_future = std::async(std::launch::async, [this, tname, token, timestep, p]() {
                     setThreadName(tname);
+                    PROF_SCOPE(PROF_CTX("read t=" + std::to_string(timestep) + " b=" + std::to_string(p)));
                     if (!read(*token, timestep, p)) {
-                        sendInfo("error reading time data %d on partition %d", timestep, p);
+                        sendError("error reading time data %d on partition %d", timestep, p);
                         return false;
                     }
                     return true;
@@ -210,7 +220,7 @@ bool Reader::readTimestep(std::shared_ptr<Token> &prev, const ReaderProperties &
             }
         }
         if (cancelRequested()) {
-            if (m_parallel != Serial) {
+            if (!serial) {
                 waitForReaders(0, result);
                 prev.reset();
             }
@@ -219,7 +229,7 @@ bool Reader::readTimestep(std::shared_ptr<Token> &prev, const ReaderProperties &
         if (!result)
             break;
     }
-    if (m_parallel == Serial)
+    if (serial)
         return result;
     if (m_parallel == ParallelizeBlocks) {
         waitForReaders(0, result);
@@ -269,20 +279,23 @@ bool Reader::readTimesteps(std::shared_ptr<Token> &prev, const ReaderProperties 
 bool Reader::prepare()
 {
     if (!m_readyForRead) {
-        sendInfo("not ready for reading");
+        sendError("not ready for reading");
         return true;
     }
 
-    if (!prepareRead()) {
-        sendInfo("initiating read failed");
-        return true;
+    {
+        PROF_SCOPE(PROF_CTX("prepareRead"));
+        if (!prepareRead()) {
+            sendError("initiating read failed");
+            return true;
+        }
     }
 
     auto first = m_first->getValue();
     auto last = m_last->getValue();
     if (last < 0)
         last = m_numTimesteps - 1;
-    auto inc = m_increment->getValue();
+    auto inc = timeIncrement();
     auto rTime = ReaderTime(first, last, inc);
 
     int numpart = m_numPartitions;
@@ -340,9 +353,12 @@ bool Reader::prepare()
         }
     }
 
-    //finish read
-    if (!finishRead()) {
-        sendError("error finishing read");
+    {
+        PROF_SCOPE(PROF_CTX("finishRead"));
+        //finish read
+        if (!finishRead()) {
+            sendError("error finishing read");
+        }
     }
 
     return true;
@@ -354,9 +370,24 @@ bool Reader::compute()
     return true;
 }
 
-bool Reader::examine(const Parameter *param)
+void Reader::updateMeta(vistle::Object::ptr object) const
 {
-    return false;
+    if (!object)
+        return;
+
+    {
+        std::lock_guard guard(object->objectMutex());
+        object->addAttribute(attribute::DatasetName, m_datasetName);
+    }
+
+    // update referenced objects, if not yet valid
+    auto refs = object->referencedObjects();
+    for (auto &ref: refs) {
+        std::lock_guard guard(ref->objectMutex());
+        auto o = std::const_pointer_cast<Object>(ref);
+        o->addAttribute(attribute::DatasetName, m_datasetName);
+    }
+    Module::updateMeta(object);
 }
 
 bool Reader::prepareRead()
@@ -376,7 +407,10 @@ bool Reader::finishRead()
 
 int Reader::timeIncrement() const
 {
-    return m_increment->getValue();
+    auto inc = m_increment->getValue();
+    if (inc == 0)
+        inc = 1;
+    return inc;
 }
 
 /**
@@ -472,6 +506,7 @@ bool Reader::changeParameters(std::map<std::string, const Parameter *> params)
     for (auto &p: params) {
         auto it = m_observedParameters.find(p.second);
         if (it != m_observedParameters.end()) {
+            PROF_SCOPE(PROF_CTX("examine, all parameters"));
             m_readyForRead = examine();
             ret &= m_readyForRead;
             break;
@@ -494,8 +529,8 @@ bool Reader::changeParameter(const Parameter *param)
             val = val.substr(slash + 1);
         }
         auto dot = val.find('.');
-        val = val.substr(0, dot);
-        setItemInfo(val);
+        m_datasetName = val.substr(0, dot);
+        setItemInfo(m_datasetName);
     }
 
     bool ret = Module::changeParameter(param);
@@ -503,6 +538,7 @@ bool Reader::changeParameter(const Parameter *param)
     if (!m_inhibitExamine) {
         auto it = m_observedParameters.find(param);
         if (it != m_observedParameters.end()) {
+            PROF_SCOPE(PROF_CTX("examine, param=" + param->getName()));
             m_readyForRead = examine(param);
             ret &= m_readyForRead;
         }
@@ -712,8 +748,13 @@ void Reader::Token::applyMeta(Object::ptr obj) const
 
     reader()->updateMeta(obj);
 
-    obj->setTimestep(m_meta.timeStep());
-    obj->setNumTimesteps(m_meta.timeStep() < 0 ? -1 : m_meta.numTimesteps());
+    if (m_meta.numTimesteps() == -1 || m_meta.numTimesteps() > 1) {
+        obj->setTimestep(m_meta.timeStep());
+        obj->setNumTimesteps(m_meta.timeStep() < 0 ? -1 : m_meta.numTimesteps());
+    } else {
+        obj->setTimestep(-1);
+        obj->setNumTimesteps(-1);
+    }
     obj->setBlock(m_meta.block());
     obj->setNumBlocks(m_meta.numBlocks());
 }
@@ -750,10 +791,11 @@ Reader *Reader::Token::reader() const
 
 int Reader::ReaderTime::calc_numtime() const
 {
-    int numtime{-1};
-    auto calc = [=]() {
+    auto calc = [this]() {
         return (m_last - m_first) / m_inc + 1;
     };
+
+    int numtime{-1};
     if (m_inc > 0) {
         if (m_last >= m_first)
             numtime = calc();

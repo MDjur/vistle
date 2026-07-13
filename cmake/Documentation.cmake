@@ -32,7 +32,7 @@ endmacro()
 # e.g. "this is a test" -> "This Is a Test"
 function(titlecase INPUT OUTPUT_VAR)
     execute_process(
-        COMMAND "${Python_EXECUTABLE}" "${TOOLDIR}/titlecase.py" "${INPUT}"
+        COMMAND "${Python3_EXECUTABLE}" "${TOOLDIR}/titlecase.py" "${INPUT}"
         OUTPUT_VARIABLE TITLE
         OUTPUT_STRIP_TRAILING_WHITESPACE)
     set(${OUTPUT_VAR}
@@ -156,7 +156,7 @@ function(configure_documentation)
         ${CMAKE_COMMAND}
         -E
         env
-        ${Python_EXECUTABLE}
+        ${Python3_EXECUTABLE}
         ${TOOLDIR}/insertModuleLinks.py
         ${MODULE_DESCRIPTION_FILE}
         ${PROJECT_SOURCE_DIR}
@@ -195,7 +195,7 @@ function(configure_documentation)
     add_dependencies(vistle_doc configure_module_documentation_files)
 endfunction()
 
-set(RUN_VISTLE vistle -q --vrb=no)
+set(RUN_VISTLE COVER_TERMINATE_SESSION=1 vistle -q --vrb=no)
 macro(add_module_doc_target modulename CATEGORY)
     string(TOLOWER ${CATEGORY} category)
     set(MODULE ${modulename})
@@ -218,7 +218,9 @@ macro(add_module_doc_target modulename CATEGORY)
     set(DOC_COMMAND
         ${CMAKE_COMMAND} -E env VISTLE_DOCUMENTATION_TARGET=${modulename} VISTLE_BINARY_DIR=${CMAKE_BINARY_DIR}
         VISTLE_MODULE_SOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR} VISTLE_DOCUMENTATION_CATEGORY=${category}
-        VISTLE_DOCUMENTATION_SOURCE_DIR=${VISTLE_DOCUMENTATION_SOURCE_DIR} ${RUN_VISTLE} --batch ${VISTLE_DOCUMENTATION_WORKFLOW})
+        VISTLE_DOCUMENTATION_SOURCE_DIR=${VISTLE_DOCUMENTATION_SOURCE_DIR}
+        VISTLE_LOGFILE=${PROJECT_BINARY_DIR}/logs/vistle_doc/geninfo-${modulename}_{port}_{id}_{name}.log ${RUN_VISTLE} --batch
+        ${VISTLE_DOCUMENTATION_WORKFLOW})
 
     add_custom_command(
         OUTPUT ${OUTPUT_FILE}
@@ -238,7 +240,7 @@ macro(add_module_doc_target modulename CATEGORY)
 
     foreach(file ${WORKFLOWS})
         get_filename_component(workflow ${file} NAME_WLE)
-        message("Workflow: ${modulename} ${workflow} ${file}")
+        #message("Workflow: ${modulename} ${workflow} ${file}")
 
         set(output_dir ${VISTLE_DOCUMENTATION_SOURCE_DIR}/module/${category}/${modulename})
 
@@ -246,6 +248,16 @@ macro(add_module_doc_target modulename CATEGORY)
         # prevents vistle from asking to save the workflow
         generate_result_snapshot(${modulename} ${workflow} ${output_dir})
         generate_network_snapshot_and_quit(${modulename} ${workflow} ${output_dir})
+        set(out ${output_dir}/${workflow}.vsl)
+        set(in ${CMAKE_CURRENT_LIST_DIR}/${workflow}.vsl)
+        add_custom_command(
+            OUTPUT ${out}
+            COMMAND ${CMAKE_COMMAND} -E copy ${in} ${out}
+            DEPENDS ${in} ${modulename}
+            COMMENT "Documentation - copying workflow: ${in} -> ${out}")
+        set(custom_target ${modulename}_${workflow}_copy)
+        add_custom_target(${custom_target} DEPENDS ${out})
+        add_dependencies(vistle_module_doc ${custom_target})
     endforeach()
 endmacro()
 
@@ -277,13 +289,17 @@ macro(generate_snapshot_base modulename network_file output_dir workflow result)
         string(APPEND custom_target _workflow)
     endif()
 
-    if(${result} OR ${workflow})
+    if(${result}
+       OR ${workflow}
+       AND (NOT "${output_files}x" STREQUAL "x"))
         set(coconfig ${PROJECT_SOURCE_DIR}/doc/build/config.vistle.doc.xml)
         set(script ${TOOLDIR}/snapShot.py)
         add_custom_command(
             OUTPUT ${output_files}
-            COMMAND ${CMAKE_COMMAND} -E env VISTLE_DOC_IMAGE_NAME=${network_file} VISTLE_DOC_SOURCE_DIR=${CMAKE_CURRENT_LIST_DIR}
-                    VISTLE_DOC_TARGET_DIR=${output_dir} VISTLE_DOC_ARGS=${VISTLE_DOC_ARGS} COCONFIG=${coconfig} ${RUN_VISTLE} ${batch} ${script}
+            COMMAND
+                ${CMAKE_COMMAND} -E env VISTLE_DOC_IMAGE_NAME=${network_file} VISTLE_DOC_SOURCE_DIR=${CMAKE_CURRENT_LIST_DIR}
+                VISTLE_DOC_TARGET_DIR=${output_dir} VISTLE_DOC_ARGS=${VISTLE_DOC_ARGS} COCONFIG=${coconfig}
+                VISTLE_LOGFILE=${PROJECT_BINARY_DIR}/logs/vistle_doc/snapshot-${network_file}_{port}_{id}_{name}.log ${RUN_VISTLE} ${batch} ${script}
             DEPENDS ${modulename}
                     ${CMAKE_CURRENT_LIST_DIR}/${network_file}.vsl
                     ${viewpoint}

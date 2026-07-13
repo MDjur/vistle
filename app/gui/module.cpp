@@ -22,6 +22,8 @@
 
 #include "module.h"
 #include "connection.h"
+#include "errorindicator.h"
+#include "colormap.h"
 #include "dataflownetwork.h"
 #include "mainwindow.h"
 #include "uicontroller.h"
@@ -61,9 +63,12 @@ Module::Module(QGraphicsItem *parent, QString name)
 , m_spawnUuid(nil_uuid())
 , m_Status(SPAWNING)
 , m_validPosition(false)
+, m_errorIndicator(new ErrorIndicator(this))
 , m_fontHeight(0.)
 {
     setName(name);
+
+    m_errorIndicator->setVisible(false);
 
     setFlag(QGraphicsItem::ItemIsMovable);
     setFlag(QGraphicsItem::ItemIsSelectable);
@@ -77,9 +82,13 @@ Module::Module(QGraphicsItem *parent, QString name)
     createGeometry();
 
     setStatus(m_Status);
-    setLayer(m_layer);
+    setLayer(DataFlowNetwork::DefaultLayer);
 
     connect(this, &Module::callshowErrorInMainThread, this, &Module::showError);
+    connect(m_errorIndicator, &ErrorIndicator::clicked, [this]() {
+        m_errorState = false;
+        setStatus(m_Status);
+    });
 }
 
 Module::~Module()
@@ -217,18 +226,16 @@ void Module::setParameterDefaults()
 {
     if (vistle::message::Id::isModule(m_id)) {
         // module id already known
-#if 0
-        vistle::message::ResetParameters m(m_id);
+        vistle::message::SetParameter m(m_id);
+        m.setInit();
         m.setDestId(m_id);
         vistle::VistleConnection::the().sendMessage(m);
-#endif
     }
 }
 
 void Module::showError()
 {
     setStatus(m_Status);
-    doLayout();
 }
 
 void Module::highlightModule(int moduleId)
@@ -413,19 +420,38 @@ void Module::doLayout()
     QRect nameRect = fm.boundingRect(m_visibleName);
     m_fontHeight = nameRect.height() + 4 * portDistance;
 
-    double w = nameRect.width() + 2 * portDistance;
+    QRect errorRect;
+    if (m_errorIndicator->isVisible()) {
+        errorRect.setWidth(m_errorIndicator->size() + portDistance);
+        errorRect.setHeight(Port::portSize);
+    } else {
+        errorRect.setWidth(0);
+        errorRect.setHeight(0);
+    }
+
+    double w = nameRect.width() + 2 * portDistance + errorRect.width();
+
     double h = m_fontHeight + 2 * portDistance;
 
     QString id = " " + QString::number(m_id);
     QRect idRect = fm.boundingRect(id);
 
-    QRect infoRect;
+    QRect infoRectTop, infoRectBottom;
     if (m_inPorts.isEmpty()) {
         QString t = m_info;
         if (t.length() > 21) {
             t = t.left(20) + "…";
         }
-        infoRect = fm.boundingRect(t);
+        infoRectTop = fm.boundingRect(t);
+    } else if (m_outPorts.size() <= 1 && !m_colormap) {
+        QString t = m_info;
+        if (t.length() > 21) {
+            t = t.left(20) + "…";
+        }
+        infoRectBottom = fm.boundingRect(t);
+    } else if (m_colormap) {
+        //infoRectBottom = m_colormap->rect().width() + 2 * portDistance + errorRect.width();
+        infoRectBottom = QRect(0, 0, m_colormap->minWidth(), m_colormap->rect().height());
     }
 
     {
@@ -434,7 +460,8 @@ void Module::doLayout()
             in->setPos(portDistance + idx * (portDistance + Port::portSize), 0.);
             ++idx;
         }
-        w = qMax(w, 2 * portDistance + idx * (portDistance + Port::portSize) + infoRect.width() + idRect.width());
+        w = qMax(w, 2 * portDistance + idx * (portDistance + Port::portSize) + infoRectTop.width() + idRect.width() +
+                        portDistance);
     }
 
     {
@@ -443,7 +470,7 @@ void Module::doLayout()
             out->setPos(portDistance + idx * (portDistance + Port::portSize), h);
             ++idx;
         }
-        w = qMax(w, 2 * portDistance + idx * (portDistance + Port::portSize));
+        w = qMax(w, 2 * portDistance + idx * (portDistance + Port::portSize) + infoRectBottom.width());
     }
 
     {
@@ -458,7 +485,13 @@ void Module::doLayout()
 
     h += Port::portSize;
 
+    if (m_colormap)
+        m_colormap->setRect(0, 0, w - 2 * portDistance, m_colormap->height());
+
     setRect(0., 0., w, h);
+    m_errorIndicator->setPos(errorPos());
+
+    update(boundingRect());
 }
 
 /*!
@@ -503,7 +536,6 @@ void Module::paint(QPainter *painter, const QStyleOptionGraphicsItem *option, QW
         } else {
             painter->setPen(highlightPen);
         }
-        painter->setBrush(brush);
     }
 
     painter->drawRoundedRect(rect(), portDistance, portDistance);
@@ -520,11 +552,19 @@ void Module::paint(QPainter *painter, const QStyleOptionGraphicsItem *option, QW
             t = t.left(20) + "…";
         }
         painter->drawText(QPointF(portDistance, m_fontHeight / 2.), t);
+    } else if (m_outPorts.size() <= 1 && !m_colormap) {
+        QString t = m_info;
+        if (t.length() > 21) {
+            t = t.left(20) + "…";
+        }
+        painter->drawText(QPointF(portDistance + (m_outPorts.size()) * (portDistance + Port::portSize),
+                                  2 * Port::portSize + m_fontHeight / 2.),
+                          t);
     }
 
     QString id = QString::number(m_id);
     QRect idRect = fm.boundingRect(id);
-    painter->drawText(rect().x() + rect().width() - idRect.width() - portDistance, m_fontHeight / 2., id);
+    painter->drawText(rect().x() + rect().width() - idRect.width() - 2. * portDistance, m_fontHeight / 2., id);
 }
 
 /*!
@@ -563,14 +603,13 @@ void Module::contextMenuEvent(QGraphicsSceneContextMenuEvent *event)
 
         static std::vector<std::vector<QString>> replaceables;
         if (replaceables.empty()) {
-            // module aliases
-            vistle::config::File modules("modules");
-            for (auto &group: modules.entries("replace")) {
-                if (auto list = modules.array<std::string>("replace", group)) {
-                    replaceables.emplace_back();
-                    for (auto e: list->value()) {
-                        replaceables.back().emplace_back(QString::fromStdString(e));
-                    }
+            auto config = vistle::config::Access();
+            auto groups = config.array<std::string>("modules", "replace", "groups");
+            for (auto g: groups->value()) {
+                replaceables.emplace_back();
+                auto group = config.array<std::string>("modules", "replace", g)->value();
+                for (auto e: group) {
+                    replaceables.back().emplace_back(QString::fromStdString(e));
                 }
             }
         }
@@ -717,6 +756,12 @@ void Module::contextMenuEvent(QGraphicsSceneContextMenuEvent *event)
         });
     }
 
+    if (m_Status == CRASHED) {
+        m_moduleMenu->insertAction(m_deleteThisAct, m_restartAct);
+    } else {
+        m_moduleMenu->removeAction(m_restartAct);
+    }
+
     m_moduleMenu->popup(event->screenPos());
 }
 
@@ -854,9 +899,13 @@ void Module::updateText()
     if (!m_displayName.isEmpty()) {
         m_visibleName = m_displayName;
     } else if (m_inPorts.isEmpty()) {
+    } else if (m_outPorts.size() <= 1 && !m_colormap) {
     } else {
         if (!m_info.isEmpty()) {
             m_visibleName = m_name;
+            if (m_colormap) {
+                m_visibleName.clear();
+            }
             if (m_name == "IndexManifolds")
                 m_visibleName = "Index";
             if (m_name.startsWith("IsoSurface"))
@@ -873,7 +922,9 @@ void Module::updateText()
                 m_visibleName = "Th";
             if (m_name.startsWith("VortexCriteria"))
                 m_visibleName = "Vortex";
-            m_visibleName += ":" + m_info;
+            if (!m_visibleName.isEmpty())
+                m_visibleName += ":";
+            m_visibleName += m_info;
             if (m_visibleName.length() > 21) {
                 m_visibleName = m_visibleName.left(20) + "…";
             }
@@ -918,25 +969,27 @@ void Module::setSpawnUuid(const boost::uuids::uuid &uuid)
 
 int Module::layer() const
 {
-    return m_layer;
+    return m_layer == DataFlowNetwork::InvalidLayer ? DataFlowNetwork::DefaultLayer : m_layer;
 }
 
 void Module::setLayer(int layer)
 {
-    if (m_layer != layer) {
-        m_layer = layer;
-        DataFlowNetwork::setParameter(vistle::message::Id::Vistle, QString("layer[%1]").arg(id()),
-                                      vistle::Integer(layer));
-    }
+    m_layer = layer;
     updateLayer();
 }
 
 void Module::updateLayer()
 {
+    if (id() != vistle::message::Id::Invalid && m_layer != DataFlowNetwork::InvalidLayer) {
+        // don't update until we have our module id
+        DataFlowNetwork::setParameter(vistle::message::Id::Vistle, QString("layer[%1]").arg(id()),
+                                      vistle::Integer(m_layer));
+    }
+
     bool oldVis = isVisible();
     int activeLayer = DataFlowView::the()->visibleLayer();
     bool newVis =
-        m_layer == DataFlowNetwork::AllLayers || m_layer == activeLayer || activeLayer == DataFlowNetwork::AllLayers;
+        layer() == DataFlowNetwork::AllLayers || layer() == activeLayer || activeLayer == DataFlowNetwork::AllLayers;
 
     if (LayersAsOpacity) {
         setEnabled(newVis);
@@ -1085,6 +1138,15 @@ QPointF Module::portPos(const Port *port) const
     return QPointF();
 }
 
+QPointF Module::errorPos() const
+{
+    if (!m_errorIndicator->isVisible())
+        return QPointF();
+    qreal w = rect().width();
+    return QPointF(w - m_errorIndicator->size() - 0.5 * portDistance,
+                   portDistance + 1.5 * Port::portSize - 0.5 * m_errorIndicator->size());
+}
+
 void Module::setStatus(Module::Status status)
 {
     m_Status = status;
@@ -1143,6 +1205,7 @@ void Module::setStatus(Module::Status status)
     if (m_errorState && m_Status != CRASHED) {
         m_borderColor = Qt::red;
     }
+    m_errorIndicator->setVisible(m_errorState);
 
     if (!m_info.isEmpty()) {
         toolTip += " - " + m_info;
@@ -1159,7 +1222,7 @@ void Module::setStatus(Module::Status status)
         m_tooltip = toolTip;
     }
 
-    update();
+    doLayout();
 }
 
 void Module::setToolTip(QString text)
@@ -1188,16 +1251,33 @@ void Module::setInfo(QString text, int type)
     updateText();
 }
 
+void Module::setColormap(int source, QString species, const Range &range, const std::vector<vistle::RGBA> *rgba)
+{
+    if (species.isEmpty() || !rgba) {
+        delete m_colormap;
+        m_colormap = nullptr;
+        return;
+    }
+
+    if (!m_colormap)
+        m_colormap = new Colormap(this);
+    m_colormap->setData(source, species, range, rgba);
+    //m_colormap->setPos(portDistance, rect().top() + Port::portSize + portDistance);
+    m_colormap->setPos(portDistance, rect().top() + 2 * Port::portSize + portDistance);
+
+    updateText();
+}
+
 void Module::clearMessages()
 {
     m_messages.clear();
     m_errorState = false;
     setStatus(m_Status);
-    doLayout();
 }
 
 void Module::moduleMessage(int type, QString message)
 {
+    m_errorIndicator->addMessage(message, type);
     m_messages.push_back({type, message});
     if (type == vistle::message::SendText::Error) {
         if (!m_errorState) {

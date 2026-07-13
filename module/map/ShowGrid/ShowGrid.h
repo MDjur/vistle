@@ -7,17 +7,22 @@
 class ShowGrid: public vistle::Module {
 public:
     ShowGrid(const std::string &name, int moduleID, mpi::communicator comm);
-    ~ShowGrid();
 
 private:
-    virtual bool compute();
+    bool compute() override;
 
     vistle::FloatParameter *m_cellScale = nullptr;
     vistle::IntParameter *m_CellNrMin = nullptr;
     vistle::IntParameter *m_CellNrMax = nullptr;
     vistle::StringParameter *m_cells = nullptr;
+    vistle::IntParameter *m_makeBars = nullptr;
 
-    vistle::ResultCache<vistle::Lines::ptr> m_cache;
+    struct Result {
+        vistle::Lines::ptr lines;
+        std::vector<vistle::Index> remap;
+        bool haveOutput = false;
+    };
+    vistle::ResultCache<Result> m_cache;
 };
 
 #endif

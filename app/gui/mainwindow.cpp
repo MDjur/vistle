@@ -17,6 +17,7 @@
 
 #include <QString>
 #include <QSettings>
+#include <QToolButton>
 
 namespace gui {
 
@@ -32,6 +33,15 @@ MainWindow::MainWindow(QWidget *parent)
 {
     // declare list of names of modules, pass to the scene
     ui->setupUi(this);
+
+    if (auto exec = dynamic_cast<QToolButton *>(ui->toolBar->widgetForAction(ui->actionExecute))) {
+        exec->setPopupMode(QToolButton::MenuButtonPopup);
+        auto menu = new QMenu(exec);
+        menu->addAction(ui->actionExecuteChanged);
+        menu->addAction(ui->actionExecuteWorkflow);
+        exec->setMenu(menu);
+        connect(ui->actionExecute, &QAction::triggered, [this]() { emit updateDataFlow(); });
+    }
 
     setCorner(Qt::TopLeftCorner, Qt::LeftDockWidgetArea);
     setCorner(Qt::BottomLeftCorner, Qt::LeftDockWidgetArea);
@@ -68,8 +78,9 @@ MainWindow::MainWindow(QWidget *parent)
     connect(ui->actionSaveOnGui, SIGNAL(triggered()), SIGNAL(saveDataFlowOnGui()));
     connect(ui->actionSaveOnHub, SIGNAL(triggered()), SIGNAL(saveDataFlowOnHub()));
     ui->actionSaveOnHub->setShortcut(QKeySequence::StandardKey::SaveAs);
-    connect(ui->actionExecute, SIGNAL(triggered()), SIGNAL(executeDataFlow()));
-    ui->actionExecute->setShortcut(QKeySequence::StandardKey::Refresh);
+    connect(ui->actionExecuteWorkflow, SIGNAL(triggered()), SIGNAL(executeDataFlow()));
+    connect(ui->actionExecuteChanged, SIGNAL(triggered()), SIGNAL(updateDataFlow()));
+    ui->actionExecuteChanged->setShortcut(QKeySequence::StandardKey::Refresh);
     connect(ui->actionConnect, SIGNAL(triggered()), SIGNAL(connectVistle()));
     connect(ui->actionShow_Session_URL, SIGNAL(triggered()), SIGNAL(showSessionUrl()));
     connect(ui->actionCopy_Session_URL, SIGNAL(triggered()), SIGNAL(copySessionUrl()));
@@ -97,8 +108,6 @@ MainWindow::MainWindow(QWidget *parent)
 
     connect(ui->actionAbout, SIGNAL(triggered()), SIGNAL(aboutVistle()));
     ui->actionAbout->setMenuRole(QAction::AboutRole);
-    connect(ui->actionAbout_License, SIGNAL(triggered()), SIGNAL(aboutLicense()));
-    connect(ui->actionAbout_Icons, SIGNAL(triggered()), SIGNAL(aboutIcons()));
     connect(ui->actionAbout_Qt, SIGNAL(triggered()), SIGNAL(aboutQt()));
     ui->actionAbout_Qt->setMenuRole(QAction::AboutQtRole);
 

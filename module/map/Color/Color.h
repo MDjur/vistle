@@ -3,9 +3,13 @@
 
 #include <vistle/module/module.h>
 #include <vistle/core/vector.h>
-#include <vistle/core/texture1d.h>
 
 #include <deque>
+#include <cstdint>
+#include <map>
+#include <memory>
+#include <string>
+#include <vector>
 
 #ifdef COLOR_RANDOM
 #define Color ColorRandom
@@ -17,25 +21,21 @@ public:
     typedef vistle::Vector4 RGBA;
     typedef std::map<vistle::Scalar, RGBA> TF;
 
-    ColorMap(const size_t steps);
+    ColorMap(const size_t steps, const std::string &seed = std::string());
     ColorMap(TF &pins, const size_t steps, const size_t width, vistle::Scalar center = 0.5f,
              vistle::Scalar compress = 1.f);
     ~ColorMap();
 
-    std::vector<unsigned char> data;
+    std::vector<uint8_t> data;
     size_t width = 0;
 };
 
 class Color: public vistle::Module {
 public:
     Color(const std::string &name, int moduleID, mpi::communicator comm);
-    ~Color();
 
 private:
-    vistle::Texture1D::ptr addTexture(vistle::DataBase::const_ptr object, const vistle::Scalar min,
-                                      const vistle::Scalar max, const ColorMap &cmap);
-
-    void getMinMax(vistle::DataBase::const_ptr object, vistle::Scalar &min, vistle::Scalar &max);
+    std::pair<vistle::Scalar, vistle::Scalar> getMinMax(vistle::DataBase::const_ptr object) const;
     void binData(vistle::DataBase::const_ptr object, std::vector<unsigned long> &binsVec);
     void computeMap();
     void sendColorMap();
@@ -51,8 +51,11 @@ private:
 
     bool m_haveData = false;
     void updateHaveData();
+    void updateRangeParameters();
 
-#ifndef COLOR_RANDOM
+#ifdef COLOR_RANDOM
+    vistle::StringParameter *m_randomSeed = nullptr;
+#else
     std::map<int, ColorMap::TF> transferFunctions;
     vistle::StringParameter *m_rgbFile = nullptr;
 #endif
@@ -61,7 +64,7 @@ private:
 
     bool m_autoRange = true, m_autoInsetCenter = true, m_nest = false;
     vistle::StringParameter *m_speciesPara = nullptr;
-    vistle::IntParameter *m_autoRangePara, *m_autoInsetCenterPara, *m_nestPara;
+    vistle::IntParameter *m_autoRangePara = nullptr, *m_autoInsetCenterPara = nullptr, *m_nestPara = nullptr;
     vistle::FloatParameter *m_minPara = nullptr, *m_maxPara = nullptr;
     vistle::IntParameter *m_constrain = nullptr;
     vistle::IntParameter *m_preview = nullptr;
@@ -87,10 +90,9 @@ private:
     bool m_reverse = false;
 
     std::string m_species;
+    int m_sourceId = vistle::message::Id::Invalid;
     bool m_colorMapSent = false;
     vistle::Port *m_dataIn = nullptr;
-    vistle::Port *m_dataOut = nullptr, *m_colorOut = nullptr;
-    vistle::ResultCache<vistle::Object::ptr> m_cache;
 };
 
 #endif

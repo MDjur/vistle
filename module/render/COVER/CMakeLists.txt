@@ -3,9 +3,12 @@ if(NOT COVER_FOUND)
     message("COVER not found - not building COVER wrapper")
     return()
 endif()
+if(NOT OPENSCENEGRAPH_FOUND)
+    message("OpenSceneGraph not found - not building COVER wrapper")
+    return()
+endif()
 
 add_definitions(-DHAS_MPI)
-add_definitions(-DCOVER_PLUGIN)
 
 set(visibility EXPORT)
 set(vistle_install_include_directory "module/render/COVER")
@@ -18,6 +21,12 @@ vistle_add_library(
     SHARED
     COVER.cpp
     COVER.h
+    CoverVariant.cpp
+    CoverVariant.h
+    CoverCreator.cpp
+    CoverCreator.h
+    PluginRenderObject.cpp
+    PluginRenderObject.h
     VistleGeometryGenerator.h
     VistleGeometryGenerator.cpp
     CoverConfigBridge.h
@@ -56,7 +65,7 @@ target_include_directories(
     PRIVATE plugin
     PRIVATE .
     PRIVATE ..)
-target_link_libraries(COVER vistle_cover)
+target_link_libraries(COVER PRIVATE vistle_cover)
 
 if(VISTLE_MULTI_PROCESS)
     add_module2(COVER_plugin FALSE "VR renderer for immersive environments" coverwrapper.cpp)
@@ -68,7 +77,7 @@ if(VISTLE_MULTI_PROCESS)
         PRIVATE plugin
         PRIVATE .
         PRIVATE ..)
-    target_link_libraries(COVER_plugin vistle_cover)
+    target_link_libraries(COVER_plugin PRIVATE vistle_cover)
     set_target_properties(COVER_plugin PROPERTIES OUTPUT_NAME "COVER")
 endif()
 

@@ -1,6 +1,6 @@
 /**\file
  * \brief RhrClient plugin class
- * 
+ *
  * \author Martin Aumüller <aumueller@hlrs.de>
  * \author (c) 2013 HLRS
  *
@@ -43,6 +43,7 @@
 #include <vistle/rhr/rfbext.h>
 #include <vistle/util/crypto.h>
 #include <vistle/util/hostname.h>
+#include <vistle/util/strings.h>
 #include <vistle/module/module.h>
 #include <vistle/core/statetracker.h>
 
@@ -58,7 +59,6 @@
 
 using namespace opencover;
 using namespace vistle;
-using message::RemoteRenderMessage;
 
 typedef std::lock_guard<std::recursive_mutex> lock_guard;
 
@@ -548,7 +548,7 @@ bool RhrClient::init()
 
     std::string confMode = covise::coCoviseConfig::getEntry("reprojectionMode", configKey);
     if (!confMode.empty()) {
-        std::transform(confMode.begin(), confMode.end(), confMode.begin(), ::tolower);
+        confMode = vistle::to_lower(confMode);
         if (confMode == "disable" || confMode == "asis")
             m_configuredMode = MultiChannelDrawer::AsIs;
         else if (confMode == "points")
@@ -1163,15 +1163,17 @@ void RhrClient::addRemoteConnection(const std::string &serverKey, const std::str
     remote->startThread();
 
     unsigned short port = 0;
-    if (remote->isListener() && remote->m_setServerParameters && moduleId != vistle::message::Id::Invalid) {
-        while (!remote->isListening() && !remote->isConnected()) {
-            usleep(1000);
-        }
+    if (coVRMSController::instance()->isMaster()) {
+        if (remote->isListener() && remote->m_setServerParameters && moduleId != vistle::message::Id::Invalid) {
+            while (!remote->isListening() && !remote->isConnected()) {
+                usleep(1000);
+            }
 
-        port = remote->m_port;
-    } else {
-        while (!remote->isListening() && !remote->isConnected()) {
-            usleep(1000);
+            port = remote->m_port;
+        } else {
+            while (!remote->isListening() && !remote->isConnected()) {
+                usleep(1000);
+            }
         }
     }
 

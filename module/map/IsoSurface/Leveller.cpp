@@ -1,5 +1,5 @@
 //
-//This code is used for both IsoCut and IsoSurface!
+//This code is used for both CuttingSurface and IsoSurface!
 //
 
 #ifdef __APPLE__
@@ -33,8 +33,6 @@
 
 using namespace vistle;
 
-
-const int MaxNumData = 6;
 const Scalar EPSILON(1e-10);
 
 namespace {
@@ -371,17 +369,12 @@ struct ComputeOutput {
 
                 const Index numVert = m_data.m_numVertices[ValidCellIndex];
                 Index numAvg = 0;
-                Scalar middleData[MaxNumData];
-                Index middleDataI[MaxNumData];
-                Byte middleDataB[MaxNumData];
-                for (int i = 0; i < MaxNumData; i++) {
-                    middleData[i] = 0;
-                    middleDataI[i] = 0;
-                    middleDataB[i] = 0;
-                };
-                Scalar cd1[MaxNumData], cd2[MaxNumData];
-                Index cd1I[MaxNumData], cd2I[MaxNumData];
-                Byte cd1B[MaxNumData], cd2B[MaxNumData];
+                std::vector<Scalar> middleData(m_data.m_numInVertData);
+                std::vector<Index> middleDataI(m_data.m_numInVertDataI);
+                std::vector<Byte> middleDataB(m_data.m_numInVertDataB);
+                std::vector<Scalar> cd1(m_data.m_numInVertData), cd2(m_data.m_numInVertData);
+                std::vector<Index> cd1I(m_data.m_numInVertDataI), cd2I(m_data.m_numInVertDataI);
+                std::vector<Byte> cd1B(m_data.m_numInVertDataB), cd2B(m_data.m_numInVertDataB);
 
                 Index outIdx = m_data.m_LocationList[ValidCellIndex];
                 Index facestart = InvalidIndex;
@@ -541,7 +534,7 @@ struct ComputeOutput {
         } else if (m_data.m_isPoly) {
             const Index CellBegin = m_data.m_el[CellNr];
             const Index CellEnd = m_data.m_el[CellNr + 1];
-            const auto &cl = &m_data.m_cl[0];
+            const auto *cl = &m_data.m_cl[0];
 
             Index outIdx = m_data.m_LocationList[ValidCellIndex];
             Index c1 = cl[CellEnd - 1];
@@ -649,6 +642,7 @@ struct ComputeOutput {
 
 template<class Data>
 struct SelectCells {
+    // determine cells that contain the isovalue, but skip cells with NaN values
     Data &m_data;
     SelectCells(Data &data): m_data(data) {}
 
@@ -663,6 +657,9 @@ struct SelectCells {
         // also for POLYHEDRON
         for (Index i = Cell; i < nextCell; i++) {
             Scalar val = m_data.m_isoFunc(m_data.m_cl[i]);
+            if (std::isnan(val)) {
+                return 0;
+            }
             if (val > m_data.m_isovalue) {
                 havelower = 1;
                 if (havehigher)
@@ -684,6 +681,9 @@ struct SelectCells {
         int havehigher = 0;
         for (int i = 0; i < 8; ++i) {
             Scalar val = m_data.m_isoFunc(verts[i]);
+            if (std::isnan(val)) {
+                return 0;
+            }
             if (val > m_data.m_isovalue) {
                 havelower = 1;
                 if (havehigher)
@@ -712,6 +712,9 @@ struct SelectCells2D {
         Index nextCell = thrust::get<1>(iCell);
         for (Index i = Cell; i < nextCell; i++) {
             Scalar val = m_data.m_isoFunc(m_data.m_cl[i]);
+            if (std::isnan(val)) {
+                return 0;
+            }
             if (val > m_data.m_isovalue) {
                 havelower = 1;
                 if (havehigher)
@@ -734,6 +737,9 @@ struct SelectCells2D {
         if (m_data.m_cl) {
             for (Index i = begin; i < end; ++i) {
                 Scalar val = m_data.m_isoFunc(m_data.m_cl[i]);
+                if (std::isnan(val)) {
+                    return 0;
+                }
                 if (val > m_data.m_isovalue) {
                     havelower = 1;
                     if (havehigher)
@@ -747,6 +753,9 @@ struct SelectCells2D {
         } else {
             for (Index i = begin; i < end; ++i) {
                 Scalar val = m_data.m_isoFunc(i);
+                if (std::isnan(val)) {
+                    return 0;
+                }
                 if (val > m_data.m_isovalue) {
                     havelower = 1;
                     if (havehigher)
@@ -994,10 +1003,11 @@ Index Leveller::calculateSurface(Data &data)
 bool Leveller::process()
 {
 #ifndef CUTTINGSURFACE
-    Vec<Scalar>::const_ptr dataobj = Vec<Scalar>::as(m_data);
-    if (!dataobj)
+    if (!m_data)
         return false;
-    auto bounds = dataobj->getMinMax();
+    if (m_data->getSize() == 0)
+        return true;
+    std::pair<Vector1, Vector1> bounds = m_data->getMinMax();
     if (bounds.first[0] <= bounds.second[0]) {
         if (m_isoValue < bounds.first[0] || m_isoValue > bounds.second[0])
             return true;
@@ -1038,20 +1048,21 @@ bool Leveller::process()
                 val += dist;
             }
         }
-        coords[2] = &m_lg->z()[0];
+        coords[2] = m_lg->z().data();
     } else if (m_rect) {
         for (int i = 0; i < 3; ++i)
-            coords[i] = &m_rect->coords(i)[0];
+            coords[i] = m_rect->coords(i).data();
     } else if (m_str) {
         for (int i = 0; i < 3; ++i)
-            coords[i] = &m_str->x(i)[0];
+            coords[i] = m_str->x(i).data();
     }
 #ifdef CUTTINGSURFACE
-    IsoDataFunctor isofunc =
-        m_coord ? m_isocontrol.newFunc(m_grid->getTransform(), &m_coord->x()[0], &m_coord->y()[0], &m_coord->z()[0])
-                : m_isocontrol.newFunc(m_grid->getTransform(), dims, coords[0], coords[1], coords[2]);
+    IsoDataFunctor isofunc = m_coord
+                                 ? m_isocontrol.newFunc(m_grid->getTransform(), m_coord->x().data(),
+                                                        m_coord->y().data(), m_coord->z().data())
+                                 : m_isocontrol.newFunc(m_grid->getTransform(), dims, coords[0], coords[1], coords[2]);
 #else
-    IsoDataFunctor isofunc = m_isocontrol.newFunc(m_grid->getTransform(), &dataobj->x()[0]);
+    IsoDataFunctor isofunc = m_isocontrol.newFunc(m_grid->getTransform(), m_data->x().data());
 #endif
 
     std::unique_ptr<HostData> HD_ptr;
@@ -1296,10 +1307,8 @@ Normals::ptr Leveller::normresult()
     return m_normals;
 }
 
-DataBase::ptr Leveller::mapresult(int i) const
+DataBase::ptr Leveller::mapresult(unsigned i) const
 {
-    if (i < 0)
-        return DataBase::ptr();
     if (i >= m_fields.size())
         return DataBase::ptr();
 

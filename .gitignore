@@ -3,6 +3,7 @@
 /.debug
 /.buildtype
 /.spack
+/.cache
 /.flavor
 /scratch
 /build
@@ -14,9 +15,12 @@
 /*.vsl
 **/*.autosave
 /.flavor
+/.covise
 /.vs
 /.vscode
 /.idea
 /.ipynb_checkpoints
 **/.nfs*
 __pycache__
+CMakeCache.txt
+CMakeFiles/*

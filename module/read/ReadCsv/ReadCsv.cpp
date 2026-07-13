@@ -3,6 +3,8 @@
 #include <vistle/core/unstr.h>
 #include <vistle/core/points.h>
 #include <vistle/util/filesystem.h>
+#include <vistle/util/meta.h>
+#include <vistle/util/strings.h>
 
 #include <fstream>
 
@@ -132,10 +134,8 @@ bool ReadCsv::examine(const Parameter *param)
         m_choices = std::vector<std::string>{vistle::Reader::InvalidChoice};
         splitLine(m_choices, line, m_delimiter);
         auto lowerChoices = m_choices;
-        std::transform(lowerChoices.begin(), lowerChoices.end(), lowerChoices.begin(), [](std::string s) {
-            std::transform(s.begin(), s.end(), s.begin(), ::tolower);
-            return s;
-        });
+        std::transform(lowerChoices.begin(), lowerChoices.end(), lowerChoices.begin(),
+                       [](std::string s) { return to_lower(s); });
 
         for (auto p: m_selectionParams) {
             setParameterChoices(p, m_choices);
@@ -157,23 +157,6 @@ bool ReadCsv::examine(const Parameter *param)
         }
     }
     return true;
-}
-
-template<size_t N>
-struct num {
-    static const constexpr auto value = N;
-};
-
-template<class F, size_t... Is>
-void for_(F func, std::index_sequence<Is...>)
-{
-    (func(num<Is>{}), ...);
-}
-
-template<size_t N, typename F>
-void for_(F func)
-{
-    for_(func, std::make_index_sequence<N>());
 }
 
 template<size_t N, char Delimiter>
@@ -286,7 +269,7 @@ bool ReadCsv::readFile(Token &token, int timestep, int block)
             dataObjects[i]->setBlock(block);
             dataObjects[i]->setTimestep(timestep);
 
-            dataObjects[i]->addAttribute(attribute::Species, m_choices[getDataSelection(i)]);
+            dataObjects[i]->describe(m_choices[getDataSelection(i)], id());
             token.applyMeta(dataObjects[i]);
             token.addObject("data_out" + std::to_string(i), dataObjects[i]);
         }
@@ -300,14 +283,15 @@ bool ReadCsv::read(Token &token, int timestep, int block)
         sendError("At Least x and y column must be selected");
         return false;
     }
-    bool retval = false;
-    for_<3>([&](auto i) {
-        if (!retval && m_delimiter == delimiters[i.value]) {
-            retval |= readFile<delimiters[i.value]>(token, timestep, block);
+
+    bool result = false;
+    vistle::meta::_for<0, delimiters.size()>([&](auto i) {
+        constexpr char delim = delimiters[i()];
+        if (delim == m_delimiter) {
+            result = readFile<delim>(token, timestep, block);
         }
-        return false;
     });
-    return retval;
+    return result;
 }
 
 vistle::Integer ReadCsv::getCoordSelection(size_t i)

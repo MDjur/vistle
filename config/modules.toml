@@ -5,11 +5,15 @@ TubesOld = "Thicken"
 Spheres = "Thicken"
 SpheresOld = "Thicken"
 PrintAttributes = "PrintObjects"
+CellSelect = "SelectCells"
 
 ["replace"]
-renderer = [ "COVER", "BlenderRenderer", "ANARemote", "DisCOVERay", "OsgRenderer" ]
+# list of module groups that are able to replace each other
+groups = [ "renderer", "select", "color", "clip", "attribute", "info" ]
+# list all renderers - can replace each other
+renderer = [ "COVER", "BlenderRenderer", "ANARemote", "DisCOVERay", "BlackHole" ]
 select = [ "Threshold", "CellSelect" ]
 color = [ "Color", "ColorRandom" ]
-clip = [ "CutGeometry", "ClipVtkm" ]
+clip = [ "CutGeometry", "ClipVtkm", "CellClipVtkm" ]
 attribute = [ "AddAttribute", "AttachShader", "ColorAttribute", "EnableTransparency", "Variant" ]
 info = [ "ObjectStatistics", "PrintAttributes", "PrintMetaData", "Extrema" ]

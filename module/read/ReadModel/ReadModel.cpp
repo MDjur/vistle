@@ -30,6 +30,7 @@ ReadModel::ReadModel(const std::string &name, int moduleID, mpi::communicator co
 
     addIntParameter("indexed_geometry", "create indexed geometry?", 0, Parameter::Boolean);
     addIntParameter("triangulate", "only create triangles", 0, Parameter::Boolean);
+    addIntParameter("normals", "read normals, if available", 1, Parameter::Boolean);
 
     auto firstBlock = addIntParameter("first_block", "number of first block", 0);
     observeParameter(firstBlock);
@@ -41,9 +42,6 @@ ReadModel::ReadModel(const std::string &name, int moduleID, mpi::communicator co
     observeParameter(m_first);
     observeParameter(m_last);
 }
-
-ReadModel::~ReadModel()
-{}
 
 bool ReadModel::examine(const Parameter *param)
 {
@@ -105,6 +103,7 @@ Object::ptr ReadModel::load(const std::string &name) const
     Object::ptr ret;
     Assimp::Importer importer;
     bool indexed = false;
+    bool readNormals = getIntParameter("normals");
     unsigned int readFlags = aiProcess_PreTransformVertices | aiProcess_SortByPType | aiProcess_ImproveCacheLocality |
                              aiProcess_OptimizeGraph | aiProcess_OptimizeMeshes;
     if (getIntParameter("indexed_geometry")) {
@@ -138,8 +137,8 @@ Object::ptr ReadModel::load(const std::string &name) const
                     }
                     Polygons::ptr poly(new Polygons(numFace, numIndex, numVert));
                     coords = poly;
-                    auto *el = &poly->el()[0];
-                    auto *cl = indexed ? &poly->cl()[0] : nullptr;
+                    auto *el = poly->el().data();
+                    auto *cl = indexed ? poly->cl().data() : nullptr;
                     Index idx = 0, vertCount = 0;
                     for (unsigned int f = 0; f < numFace; ++f) {
                         el[idx++] = vertCount;
@@ -156,7 +155,7 @@ Object::ptr ReadModel::load(const std::string &name) const
                     Triangles::ptr tri(new Triangles(numIndex, numVert));
                     coords = tri;
                     if (indexed) {
-                        auto *cl = &tri->cl()[0];
+                        auto *cl = tri->cl().data();
                         Index vertCount = 0;
                         for (unsigned int f = 0; f < numFace; ++f) {
                             const auto &face = mesh->mFaces[f];
@@ -174,7 +173,7 @@ Object::ptr ReadModel::load(const std::string &name) const
             if (coords) {
                 Scalar *x[3] = {nullptr, nullptr, nullptr};
                 for (int c = 0; c < 3; ++c) {
-                    x[c] = &coords->x(c)[0];
+                    x[c] = coords->x(c).data();
                 }
                 for (Index i = 0; i < mesh->mNumVertices; ++i) {
                     const auto &vert = mesh->mVertices[i];
@@ -183,11 +182,11 @@ Object::ptr ReadModel::load(const std::string &name) const
                     }
                 }
                 ret = coords;
-                if (mesh->HasNormals()) {
+                if (mesh->HasNormals() && readNormals) {
                     Normals::ptr normals(new Normals(mesh->mNumVertices));
                     Scalar *n[3] = {nullptr, nullptr, nullptr};
                     for (int c = 0; c < 3; ++c) {
-                        n[c] = &normals->x(c)[0];
+                        n[c] = normals->x(c).data();
                     }
                     for (Index i = 0; i < mesh->mNumVertices; ++i) {
                         const auto &norm = mesh->mNormals[i];

@@ -25,9 +25,6 @@ Transversalflussmaschine::Transversalflussmaschine(const std::string &name, int 
     observeParameter(m_format);
 }
 
-Transversalflussmaschine::~Transversalflussmaschine()
-{}
-
 constexpr size_t numCoords = 3;
 
 bool checkFormat(const std::array<std::unique_ptr<rapidcsv::Document>, 3> &data)
@@ -178,7 +175,7 @@ bool Transversalflussmaschine::read(Token &token, int timestep, int block)
 
         obj->setMapping(vistle::DataBase::Vertex);
         obj->setGrid(m_grid);
-        obj->addAttribute(attribute::Species, m_species);
+        obj->describe(m_species, id());
         obj->setTimestep(timestep);
         token.applyMeta(obj);
         token.addObject(m_dataPort, obj);

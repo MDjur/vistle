@@ -2,10 +2,13 @@
  * Visualization Testing Laboratory for Exascale Computing (VISTLE)
  */
 
+#include "vistle/core/messages.h"
+#include <chrono>
 #include <iostream>
-#include <fstream>
+#include <iomanip>
 #include <exception>
 #include <cstdlib>
+#include <numbers>
 #include <sstream>
 #include <cassert>
 #include <future>
@@ -29,6 +32,7 @@
 #include <vistle/util/url.h>
 #include <vistle/util/version.h>
 #include <vistle/core/message.h>
+#include <vistle/core/message/colormap.h>
 #include <vistle/core/tcpmessage.h>
 #include <vistle/core/messagerouter.h>
 #include <vistle/core/porttracker.h>
@@ -49,6 +53,7 @@
 #include <boost/asio.hpp>
 #include <boost/algorithm/string/predicate.hpp>
 #include <boost/program_options.hpp>
+#include <boost/tokenizer.hpp>
 #ifdef __linux__
 #include <sys/prctl.h>
 #endif
@@ -66,7 +71,6 @@
 
 namespace asio = boost::asio;
 using std::shared_ptr;
-namespace dir = vistle::directory;
 
 namespace vistle {
 
@@ -173,7 +177,7 @@ void Hub::ObservedChild::sendOutputToUi(bool console) const
     if (numDiscarded > 0) {
         std::ostringstream str;
         str << "[" << numDiscarded << " lines of output discarded]";
-        hub->sendInfo(str.str(), moduleId);
+        sendTextToUi(SendText::Info, 0, str.str(), moduleId);
     }
     size_t count = numDiscarded, startLine = count;
     std::string text;
@@ -208,12 +212,28 @@ void Hub::ObservedChild::setOutputStreaming(bool enable)
     streamOutput = enable;
 }
 
+std::string Hub::msgPrefix(std::string prefix,
+                           const std::chrono::time_point<std::chrono::high_resolution_clock> &time) const
+{
+    while (prefix.length() < 4)
+        prefix = " " + prefix;
+
+    auto elapsed = time - m_startTime;
+    double ms = std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count();
+
+    std::stringstream str;
+    str << "[";
+    str << std::fixed << std::setw(7) << std::setprecision(2) << (ms / 1000.0);
+    str << " " << prefix << "] ";
+    return str.str();
+}
+
 #define CERR \
-    std::cerr << "Hub" << (message::Id::isHub(m_hubId) ? " " + std::to_string(message::Id::MasterHub - m_hubId) : "") \
-              << ": "
+    std::cerr << msgPrefix( \
+        "Hub" + (message::Id::isHub(m_hubId) ? std::to_string(message::Id::MasterHub - m_hubId) : std::string()))
 
 static Hub *hub_instance = nullptr;
-volatile std::atomic<bool> Hub::m_interrupt(false);
+volatile std::atomic<bool> Hub::s_interrupt(false);
 
 void Hub::signalHandler(const boost::system::error_code &error, int signal_number)
 {
@@ -229,7 +249,7 @@ void Hub::signalHandler(const boost::system::error_code &error, int signal_numbe
     case SIGINT:
     case SIGTERM:
         //std::cerr << "Hub: interruting because of signal" << std::endl;
-        m_interrupt = true;
+        s_interrupt = true;
         break;
     }
 }
@@ -286,7 +306,7 @@ Hub::Hub(bool inManager)
 , m_isMaster(true)
 , m_slaveCount(0)
 , m_hubId(Id::Invalid)
-, m_moduleCount(0)
+, m_moduleCount(Id::ModuleBase)
 , m_traceMessages(message::INVALID)
 , m_barrierActive(false)
 , m_workGuard(asio::make_work_guard(m_ioContext))
@@ -296,6 +316,8 @@ Hub::Hub(bool inManager)
 {
     assert(!hub_instance);
     hub_instance = this;
+
+    m_startTime = std::chrono::high_resolution_clock::now();
 
     if (!inManager) {
         message::DefaultSender::init(m_hubId, 0);
@@ -314,15 +336,16 @@ Hub::Hub(bool inManager)
         }
 #endif
     }
+
     make.setId(m_hubId);
     make.setRank(0);
-    m_uiManager.lockUi(true);
+    m_uiManager.lock();
 
     for (int i = 0; i < 4; ++i)
         startIoThread();
 
     // install a signal handler for e.g. Ctrl-c
-    m_interrupt = false;
+    s_interrupt = false;
     m_signals.add(SIGINT);
     m_signals.add(SIGTERM);
     m_signals.async_wait(signalHandler);
@@ -362,8 +385,14 @@ Hub::~Hub()
         sendMaster(message::CloseConnection("terminating"));
     }
 
-    while (!m_sockets.empty()) {
-        removeSocket(m_sockets.begin()->first);
+    {
+        std::unique_lock<std::mutex> lock(m_socketMutex);
+        while (!m_sockets.empty()) {
+            auto sock = m_sockets.begin()->first;
+            lock.unlock();
+            removeSocket(sock);
+            lock.lock();
+        }
     }
 
     m_tunnelManager.cleanUp();
@@ -392,8 +421,10 @@ void Hub::initiateQuit()
 int Hub::run()
 {
     try {
-        while (dispatch())
-            ;
+        assert(m_nestingLevel == 0);
+        while (dispatch()) {
+            assert(m_nestingLevel == 0);
+        }
     } catch (vistle::exception &e) {
         std::cerr << "Hub: fatal exception: " << e.what() << std::endl << e.where() << std::endl;
         return 1;
@@ -455,11 +486,13 @@ boost::program_options::options_description &Hub::options()
         ("shell,s", "start interactive Python shell (requires ipython or python)")
         ("port,p", po::value<unsigned short>(), "control port")
         ("dataport", po::value<unsigned short>(), "data port")
-        ("execute,e", "call compute() after workflow has been loaded")
+        ("execute,exec,e", "call compute() after workflow has been loaded")
+        ("once", "call compute() after workflow has been loaded and then quit")
         ("snapshot", po::value<std::string>(), "store screenshot of workflow to this location")
         ("libsim,l", po::value<std::string>(), "connect to a LibSim instrumented simulation by entering the path to the .sim2 file")
         ("cover", "use OpenCOVER.mpi to manage Vistle session on cluster")
         ("vrb", po::value<std::string>(), "how to launch VRB on principal hub (tui/gui/no)")
+        ("replace", po::value<std::string>(), "replace modules")
         ("exposed,gateway-host,gateway,gw", po::value<std::string>(), "ports are exposed externally on this host")
         ("root", po::value<std::string>(), "path to Vistle build directory")
         ("buildtype", po::value<std::string>(), "build type suffix to binary in Vistle build directory")
@@ -491,6 +524,15 @@ bool Hub::init(int argc, char *argv[])
     m_config.reset(new config::Access(m_name, m_name));
     m_config->setPrefix(m_dir->prefix());
 
+    if (auto env_logfile = getenv("VISTLE_LOGFILE")) {
+        m_logfileFormat = env_logfile;
+    } else {
+        m_logfileFormat = *m_config->value<std::string>("system", "logfile", platform, "");
+        if (m_logfileFormat.empty() && !platform_fallback.empty()) {
+            m_logfileFormat = *m_config->value<std::string>("system", "logfile", platform_fallback, "");
+        }
+    }
+
     m_basePort = *m_config->value<int64_t>("system", "net", "controlport", m_basePort);
 
     m_messageBacklog = *m_config->value<int64_t>("system", "hub", "messagebacklog", m_messageBacklog);
@@ -508,6 +550,14 @@ bool Hub::init(int argc, char *argv[])
     try {
         po::positional_options_description popt;
         popt.add("url", 1);
+        if (auto envopts = getenv("VISTLE_OPTIONS")) {
+            std::string opts(envopts);
+            boost::char_separator<char> sep(" \n\r");
+            boost::tokenizer<boost::char_separator<char>> tok(opts, sep);
+            std::vector<std::string> args;
+            std::copy(tok.begin(), tok.end(), std::back_inserter(args));
+            po::store(po::command_line_parser(args).options(desc).run(), vm);
+        }
         po::store(po::command_line_parser(argc, argv).options(desc).positional(popt).run(), vm);
         po::notify(vm);
     } catch (std::exception &e) {
@@ -516,12 +566,32 @@ bool Hub::init(int argc, char *argv[])
         return false;
     }
 
+    if (auto *verb = getenv("VISTLE_VERBOSE")) {
+        std::string v(verb);
+        size_t pos = 0;
+        do {
+            auto end = v.find_first_of(",: ", pos);
+            if (end == std::string::npos)
+                end = v.size();
+            std::string mod = v.substr(pos, end);
+            m_verboseModules.insert(mod);
+            pos = end + 1;
+        } while (pos < v.size());
+    }
+
     if (vm.count("quiet") > 0) {
         m_verbose = Verbosity::Quiet;
+    } else {
+        m_verbose += HubVerbosity::Normal;
     }
 
     if (vm.count("help")) {
         std::cout << argv[0] << " " << desc << std::endl;
+        std::cout << "some components of Vistle can be configured via environment variables, e.g.:\n";
+        std::cout << "    VISTLE_AFFINITY, VISTLE_CONNECTION, VISTLE_HOSTNAME, VISTLE_INSITU_OPTIONS,\n";
+        std::cout << "    VISTLE_INSITU_PAUSED, VISTLE_KEY, VISTLE_LOGFILE, VISTLE_OPTIONS, VISTLE_VERBOSE,\n"
+                     "    VISTLE_PRELOAD_SCRIPTS, VISTLE_SHM_PER_RANK, VISTLE_SHM_SIZE, VISTLE_STARTUP_DELAY"
+                  << std::endl;
         return false;
     }
 
@@ -534,12 +604,33 @@ bool Hub::init(int argc, char *argv[])
         CERR << desc << std::endl;
         return false;
     }
+    if (vm.count("replace") > 0) {
+        auto replacements = vm["replace"].as<std::string>();
+        size_t pos = 0;
+        while (pos < replacements.length()) {
+            size_t sep = replacements.find_first_of(",:", pos);
+            if (sep == std::string::npos) {
+                sep = replacements.length();
+            }
+            std::string pair = replacements.substr(pos, sep - pos);
+            size_t eq = pair.find('=');
+            if (eq != std::string::npos) {
+                std::string from = pair.substr(0, eq);
+                std::string to = pair.substr(eq + 1);
+                m_moduleReplacements[from] = to;
+            }
+            pos = sep + 1;
+        }
+    }
 
     if (vm.count("port") > 0) {
         m_port = vm["port"].as<unsigned short>();
     }
     if (vm.count("dataport") > 0) {
         m_dataPort = vm["dataport"].as<unsigned short>();
+    }
+    if (m_verbose > Verbosity::Console) {
+        CERR << "message level set to " << m_verbose << " (" << toString(Verbosity(m_verbose)) << ")" << std::endl;
     }
     if (m_verbose >= Verbosity::DuplicateMessages) {
         m_stateTracker.setVerbose(true);
@@ -642,18 +733,24 @@ bool Hub::init(int argc, char *argv[])
                 auto wf = url.fragment();
 
                 file.clear();
-                for (vistle::filesystem::path dir(m_dir->prefix()); dir.has_parent_path(); dir = dir.parent_path()) {
-                    if (!vistle::filesystem::exists(dir))
-                        break;
-                    auto exts = {"", ".vsl", ".py"};
-                    for (const auto &ext: exts) {
-                        auto wf_ext = wf + ext;
-                        if (vistle::filesystem::exists(dir / wf_ext)) {
-                            file = (dir / wf_ext).string();
+                auto roots = {m_dir->prefix(), m_dir->share()};
+                for (const auto &root: roots) {
+                    for (vistle::filesystem::path dir(root); dir.has_parent_path(); dir = dir.parent_path()) {
+                        if (!vistle::filesystem::exists(dir))
                             break;
+                        auto exts = {"", ".vsl", ".py"};
+                        for (const auto &ext: exts) {
+                            auto wf_ext = wf + ext;
+                            if (vistle::filesystem::exists(dir / wf_ext)) {
+                                file = (dir / wf_ext).string();
+                                break;
+                            }
                         }
+                        if (!file.empty())
+                            break;
                     }
-                    dir = dir.parent_path();
+                    if (!file.empty())
+                        break;
                 }
                 if (file.empty()) {
                     CERR << "could not locate workflow file " << wf << " in " << m_dir->prefix() << " and its parents"
@@ -756,6 +853,15 @@ bool Hub::init(int argc, char *argv[])
         return false;
     }
 
+    {
+        std::stringstream s;
+        s << hostname() << " " << port() << " " << dataPort() << " " << dataManagerBase();
+        std::string conn = s.str();
+        setenv("VISTLE_CONNECTION", conn.c_str(), 1);
+    }
+
+    vistle::directory::setVistleRoot(m_dir->prefix(), m_dir->buildType());
+
     if (m_isMaster) {
         // this is the master hub
         m_hubId = Id::MasterHub;
@@ -782,9 +888,15 @@ bool Hub::init(int argc, char *argv[])
         }
     }
 
-    if (vm.count("execute") > 0) {
+    if (vm.count("execute") || vm.count("once") > 0) {
         m_barrierAfterLoad = true;
         m_executeModules = true;
+    }
+
+    if (vm.count("once") > 0) {
+        m_barrierAfterLoad = true;
+        m_executeModules = true;
+        m_quitAfterExecute = true;
     }
 
     if (vm.count("snapshot") > 0) {
@@ -792,7 +904,7 @@ bool Hub::init(int argc, char *argv[])
         m_barrierAfterLoad = true;
     }
 
-    if (!m_inManager && !m_interrupt && !m_quitting) {
+    if (!m_inManager && !s_interrupt && !m_quitting) {
         // start UI
         if (!uiCmd.empty()) {
             m_hasUi = true;
@@ -804,67 +916,22 @@ bool Hub::init(int argc, char *argv[])
             startPythonUi();
         }
 
-        std::string port = std::to_string(this->port());
-        std::string dataport = std::to_string(dataPort());
-
         if (!m_proxyOnly) {
-            // start manager on cluster
-            std::string cmd = m_dir->bin() + "vistle_manager";
-            if (vm.count("cover") > 0) {
-                vistle::Directory dir(argc, argv);
-                vistle::directory::setVistleRoot(dir.prefix(), dir.buildType());
-#ifdef VISTLE_USE_MPI
-                cmd = "OpenCOVER.mpi";
-#else
-                cmd = "opencover";
-#endif
-                setenv("VISTLE_PLUGIN", "VistleManager", 1);
-                std::stringstream s;
-                s << hostname() << " " << port << " " << dataport;
-                std::string conn = s.str();
-                setenv("VISTLE_CONNECTION", conn.c_str(), 1);
-
-                m_coverIsManager = true;
+            std::string libsimArg = vm.count("libsim") > 0 ? vm["libsim"].as<std::string>() : "";
+            if (!startManager(vm.count("cover") > 0, libsimArg)) {
+                CERR << "FATAL: could not launch cluster manager" << std::endl;
+                exit(1);
             }
-            std::vector<std::string> args;
-            args.push_back(cmd);
-            if (!m_coverIsManager) {
-                args.push_back("--from-vistle");
-                args.push_back(hostname());
-                args.push_back(port);
-                args.push_back(dataport);
-            }
-#ifdef MODULE_THREAD
-            if (vm.count("libsim") > 0) {
-                auto sim2FilePath = vm["libsim"].as<std::string>();
-
-                CERR << "starting manager in simulation" << std::endl;
-                if (vistle::insitu::libsim::attemptLibSimConnection(sim2FilePath, args)) {
-                    sendInfo("Successfully connected to simulation");
-                } else {
-                    CERR << "failed to spawn Vistle manager in the simulation" << std::endl;
-                    exit(1);
-                }
-
-            } else {
-#endif // MODULE_THREAD
-                auto child = launchMpiProcess(Process::Manager, args);
-                if (!child) {
-                    CERR << "failed to spawn Vistle manager " << std::endl;
-                    exit(1);
-                }
-#ifdef MODULE_THREAD
-            }
-#endif // MODULE_THREAD
         }
     }
-    if (!m_interrupt && !m_quitting) {
+
+    if (!s_interrupt && !m_quitting) {
 #ifdef HAVE_PYTHON
         m_python.reset(new PythonInterpreter(m_dir->share()));
 #endif
     }
 
-    if (m_isMaster && !m_inManager && !m_interrupt && !m_quitting) {
+    if (m_isMaster && !m_inManager && !s_interrupt && !m_quitting) {
         m_hasVrb = startVrb();
     }
 
@@ -877,10 +944,8 @@ bool Hub::init(int argc, char *argv[])
         sendUi(master);
 
         if (!hubReady()) {
-            m_uiManager.lockUi(false);
             return false;
         }
-        m_uiManager.lockUi(false);
     }
 
     return true;
@@ -907,6 +972,14 @@ unsigned short Hub::dataPort() const
         return 0;
 
     return m_dataProxy->port();
+}
+
+unsigned short Hub::dataManagerBase() const
+{
+    auto p = dataPort();
+    if (p == 0)
+        p = port();
+    return p + 1;
 }
 
 std::shared_ptr<process::child>
@@ -942,13 +1015,104 @@ Hub::launchProcess(int type, const std::string &prog, const std::vector<std::str
         }
     }
 
+    std::string typePrefix;
+    switch (type) {
+    case Process::Manager:
+        typePrefix = "Mgr";
+        break;
+    case Process::Cleaner:
+        typePrefix = "Cln";
+        break;
+    case Process::GUI:
+        typePrefix = "UI";
+        break;
+    case Process::VRB:
+        typePrefix = "VRB";
+        break;
+    default:
+        typePrefix = "MOD";
+        break;
+    }
+
+    int moduleId = message::Id::isModule(type) ? type : message::Id::Invalid;
+    std::string logfile;
+    process::environment env = boost::this_process::environment();
+    process::environment childEnv = env;
+#ifdef VISTLE_USE_FMT
+    const auto *user = getenv("USER");
+    if (!user) {
+        user = getenv("USERNAME");
+    }
+    if (!user) {
+        user = "unknown";
+    }
+    const auto *tmpdir = getenv("TMPDIR");
+    if (!tmpdir) {
+        tmpdir = getenv("TEMP");
+    }
+    if (!tmpdir) {
+        tmpdir = "/tmp";
+    }
+    fmt::dynamic_format_arg_store<fmt::format_context> nargs;
+    nargs.push_back(fmt::arg("name", name));
+    nargs.push_back(fmt::arg("prog", prog));
+    nargs.push_back(fmt::arg("type", typePrefix));
+    nargs.push_back(fmt::arg("hub", m_hubId));
+    nargs.push_back(fmt::arg("port", m_port));
+    nargs.push_back(fmt::arg("host", hostname()));
+    nargs.push_back(fmt::arg("user", user));
+    nargs.push_back(fmt::arg("uid", getuid()));
+    nargs.push_back(fmt::arg("id", moduleId));
+    nargs.push_back(fmt::arg("tmpdir", tmpdir));
+    if (m_logfileFormat == "help") {
+        m_logfileFormat.clear();
+        std::cout << "Logfile format options (for VISTLE_LOGFILE or config):\n";
+        std::cout << "  {name} - process name\n";
+        std::cout << "  {prog} - program name\n";
+        std::cout << "  {type} - process type\n";
+        std::cout << "  {hub} - hub ID\n";
+        std::cout << "  {port} - port number\n";
+        std::cout << "  {host} - hostname\n";
+        std::cout << "  {user} - username\n";
+        std::cout << "  {uid} - user ID\n";
+        std::cout << "  {id} - module ID\n";
+        std::cout << "  {tmpdir} - temporary directory\n";
+    } else if (!m_logfileFormat.empty()) {
+        logfile = fmt::vformat(m_logfileFormat, nargs);
+    }
+#else
+    auto bopen = m_logfileFormat.find("{");
+    auto bclose = m_logfileFormat.find("}");
+    if (bopen == std::string::npos && bclose == std::string::npos) {
+        logfile = m_logfileFormat;
+    } else {
+        std::stringstream info;
+        info << "fmt library not available, cannot format logfile name: " << m_logfileFormat << std::endl;
+        sendInfo(info.str());
+        logfile.clear();
+    }
+#endif
+    if (logfile.empty()) {
+        if (childEnv.find("VISTLE_LOGFILE") != childEnv.end()) {
+            childEnv["VISTLE_LOGFILE"].clear();
+        }
+        if (m_verbose >= Verbosity::ManagerMessages) {
+            CERR << "logfile format is empty, not setting VISTLE_LOGFILE environment variable" << std::endl;
+        }
+    } else {
+        childEnv["VISTLE_LOGFILE"] = logfile;
+        if (m_verbose >= Verbosity::Manager) {
+            CERR << "setting VISTLE_LOGFILE to " << logfile << std::endl;
+        }
+    }
+
     std::shared_ptr<process::child> child;
     auto out = std::make_shared<process::ipstream>();
     auto err = std::make_shared<process::ipstream>();
     try {
         child = std::make_shared<process::child>(
-            path, process::args(args), terminate_with_parent(), process::std_out > *out, process::std_err > *err,
-            process::std_in < process::null, m_ioContext, process::on_exit(exit_handler));
+            path, process::args(args), terminate_with_parent(), process::environment(childEnv), process::std_out > *out,
+            process::std_err > *err, process::std_in < process::null, m_ioContext, process::on_exit(exit_handler));
     } catch (std::exception &ex) {
         std::stringstream info;
         info << "Failed to launch: " << path << ": " << ex.what();
@@ -962,50 +1126,47 @@ Hub::launchProcess(int type, const std::string &prog, const std::vector<std::str
         }
     }
 
-    auto consumeStream = [this, type, child](process::ipstream &str, message::SendText::TextType stream,
-                                             ObservedChild &obs, std::deque<ObservedChild::TaggedLine> &buf,
-                                             size_t &discardCount, std::mutex &mutex) mutable {
+
+    auto consumeStream = [this, type, typePrefix, child](process::ipstream &str, message::SendText::TextType stream,
+                                                         ObservedChild &obs, std::deque<ObservedChild::TaggedLine> &buf,
+                                                         size_t &discardCount, std::mutex &mutex) mutable {
         std::string line;
         while (child->running() && getline_multi_delim(str, line, "\n\r")) {
             std::string prefix;
+            bool print = false;
             switch (type) {
             case Process::Manager:
-                prefix = "[Mgr] ";
-                break;
             case Process::Cleaner:
-                prefix = "[Cln] ";
-                break;
             case Process::GUI:
-                prefix = "[UI] ";
-                break;
             case Process::VRB:
-                prefix = "[VRB] ";
+                prefix = typePrefix;
+                if (m_verbose >= Verbosity::Manager) {
+                    print = true;
+                }
                 break;
-            default:
-                prefix = "[" + std::to_string(obs.moduleId) + "] ";
+            default: {
+                std::string mid = std::to_string(obs.moduleId);
+                std::string mname =
+                    message::Id::isModule(obs.moduleId) ? m_stateTracker.getModuleName(obs.moduleId) : std::string();
+                prefix = mid;
+                if (m_verbose >= Verbosity::Modules) {
+                    print = true;
+                }
+                if (m_verboseModules.find(mid) != m_verboseModules.end()) {
+                    print = true;
+                }
+                if (m_verboseModules.find(mname) != m_verboseModules.end()) {
+                    print = true;
+                }
                 break;
             }
-
-            switch (type) {
-            case Process::Manager:
-            case Process::Cleaner:
-            case Process::GUI:
-            case Process::VRB:
-                if (m_verbose >= Verbosity::Manager) {
-                    if (stream == message::SendText::Cout)
-                        std::cout << prefix + line << std::flush;
-                    else
-                        std::cerr << prefix + line << std::flush;
-                }
-                break;
-            default:
-                if (m_verbose >= Verbosity::Modules) {
-                    if (stream == message::SendText::Cout)
-                        std::cout << prefix + line << std::flush;
-                    else
-                        std::cerr << prefix + line << std::flush;
-                }
-                break;
+            }
+            if (print) {
+                prefix = msgPrefix(prefix);
+                if (stream == message::SendText::Cout)
+                    std::cout << prefix + line << std::flush;
+                else
+                    std::cerr << prefix + line << std::flush;
             }
             std::lock_guard<std::mutex> lock(mutex);
             if (obs.streamOutput) {
@@ -1019,7 +1180,6 @@ Hub::launchProcess(int type, const std::string &prog, const std::vector<std::str
         }
     };
 
-    int moduleId = message::Id::isModule(type) ? type : message::Id::Invalid;
     auto &obs = m_observedChildren[child->id()];
     obs.hub = this;
     obs.child = child;
@@ -1064,6 +1224,7 @@ std::shared_ptr<process::child> Hub::launchMpiProcess(int type, const std::vecto
     if (!child && spawn != "mpirun") {
         CERR << "launchMpiProcess: failed to execute " << args[0] << " via " << spawn << ", retrying with mpirun"
              << std::endl;
+        spawn = "mpirun";
         auto child = launchProcess(type, spawn, args, prog);
     }
 #endif
@@ -1231,16 +1392,15 @@ bool Hub::removeSocket(Hub::socket_ptr sock, bool close)
 
     if (close) {
         bool open = sock->is_open();
-        try {
-            sock->shutdown(asio::ip::tcp::socket::shutdown_both);
-        } catch (std::exception &ex) {
+        boost::system::error_code ec;
+        sock->shutdown(asio::ip::tcp::socket::shutdown_both, ec);
+        if (ec && ec != boost::system::errc::not_connected && open) {
+            CERR << "socket shutdown failed: " << ec.message() << std::endl;
         }
-        try {
-            sock->close();
-        } catch (std::exception &ex) {
-            if (open) {
-                CERR << "closing socket failed: " << ex.what() << std::endl;
-            }
+        ec.clear();
+        sock->close(ec);
+        if (ec && open) {
+            CERR << "closing socket failed: " << ec.message() << std::endl;
         }
     }
 
@@ -1267,11 +1427,11 @@ bool Hub::removeSocket(Hub::socket_ptr sock, bool close)
         }
     }
 
+    std::unique_lock<std::mutex> lock(m_socketMutex);
     if (removeClient(sock)) {
         //CERR << "removed client" << std::endl;
     }
 
-    std::unique_lock<std::mutex> lock(m_socketMutex);
     bool ret = m_sockets.erase(sock) > 0;
     sock.reset();
     return ret;
@@ -1289,7 +1449,6 @@ void Hub::addClient(Hub::socket_ptr sock)
 
 bool Hub::removeClient(Hub::socket_ptr sock)
 {
-    std::unique_lock<std::mutex> lock(m_socketMutex);
     return m_clients.erase(sock) > 0;
 }
 
@@ -1334,6 +1493,8 @@ void Hub::slaveReady(Slave &slave)
 
 bool Hub::dispatch()
 {
+    ++m_nestingLevel;
+
     bool ret = true;
     bool work = false;
     size_t avail = 0;
@@ -1349,6 +1510,7 @@ bool Hub::dispatch()
                 lock.unlock();
                 CERR << "socket closed" << std::endl;
                 removeSocket(s);
+                --m_nestingLevel;
                 return true;
             }
             boost::asio::socket_base::bytes_readable command(true);
@@ -1358,6 +1520,7 @@ bool Hub::dispatch()
                 lock.unlock();
                 CERR << "socket error: " << ex.what() << std::endl;
                 removeSocket(s);
+                --m_nestingLevel;
                 return true;
             }
             if (command.get() > avail) {
@@ -1366,25 +1529,28 @@ bool Hub::dispatch()
             }
         }
         lock.unlock();
-        boost::system::error_code error;
         if (sock) {
             work = true;
-            handleWrite(sock, error);
+            if (!handleWrite(sock)) {
+                m_stateTracker.cancel();
+                if (m_nestingLevel > 1) {
+                    // interrupt script processing
+                    --m_nestingLevel;
+                    return false;
+                }
+                auto quit = make.message<message::Quit>();
+                handlePriv(quit, message::Identify::UI);
+                break;
+            }
         }
-    } while (!m_interrupt && !m_quitting && avail >= sizeof(uint32_t));
+    } while (!s_interrupt && !m_quitting && avail >= sizeof(uint32_t));
 
-    if (m_interrupt) {
+    if (s_interrupt) {
         if (m_isMaster) {
             auto quit = make.message<message::Quit>();
             sendSlaves(quit);
             sendSlaves(make.message<message::CloseConnection>("user interrupt"));
             handleMessage(quit);
-        }
-        m_workGuard.reset();
-        for (unsigned count = 0; count < 300; ++count) {
-            if (m_ioContext.stopped())
-                break;
-            usleep(10000);
         }
         emergencyQuit();
     }
@@ -1432,13 +1598,15 @@ bool Hub::dispatch()
     }
 
 
-    vistle::adaptive_wait(work);
+    vistle::adaptive_wait(work, this);
 
     if (ret == false) {
         if (m_verbose >= Verbosity::Manager) {
             CERR << "dispatch: returning false for Quit" << std::endl;
         }
     }
+
+    --m_nestingLevel;
 
     return ret;
 }
@@ -1449,18 +1617,18 @@ bool Hub::checkOutstandingDataConnections()
 
     std::unique_lock<std::mutex> dataConnGuard(m_outstandingDataConnectionMutex);
     for (auto it = m_outstandingDataConnections.begin(); it != m_outstandingDataConnections.end(); ++it) {
-        if (!it->second.valid())
+        if (!it->second.fut.valid())
             continue;
-        if (it->second.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
+        if (it->second.fut.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
             continue;
 
         changed = true;
 
         auto &add = it->first;
-        bool ok = it->second.get();
+        bool ok = it->second.fut.get();
         if (ok) {
-            m_stateTracker.handle(add, nullptr, true);
-            sendUi(add);
+            m_stateTracker.handle(add, it->second.payload.get(), true);
+            sendUi(add, message::Id::Broadcast, it->second.payload.get());
         } else {
             CERR << "could not establish data connection to hub " << add.id() << " at " << add.address() << ":"
                  << add.port() << std::endl;
@@ -1483,15 +1651,8 @@ bool Hub::checkOutstandingDataConnections()
     return changed;
 }
 
-void Hub::handleWrite(Hub::socket_ptr sock, const boost::system::error_code &error)
+bool Hub::handleWrite(Hub::socket_ptr sock)
 {
-    if (error) {
-        CERR << "error during write on socket: " << error.message() << std::endl;
-        removeSocket(sock);
-        //m_quitting = true;
-        return;
-    }
-
     message::Identify::Identity senderType = message::Identify::UNKNOWN;
     {
         std::unique_lock<std::mutex> lock(m_socketMutex);
@@ -1502,7 +1663,7 @@ void Hub::handleWrite(Hub::socket_ptr sock, const boost::system::error_code &err
 
     if (senderType == message::Identify::VRB) {
         handleVrb(sock);
-        return;
+        return true;
     }
 
     message::Buffer msg;
@@ -1523,15 +1684,15 @@ void Hub::handleWrite(Hub::socket_ptr sock, const boost::system::error_code &err
         } else {
             ok = handleMessage(msg, sock, &payload);
         }
-        if (!ok) {
-            initiateQuit();
-            //break;
-        }
+        return ok;
     } else if (ec) {
         CERR << "error during read from socket: " << ec.message() << std::endl;
         removeSocket(sock);
         //initiateQuit();
+        return false;
     }
+
+    return true;
 }
 
 bool Hub::sendMaster(const message::Message &msg, const buffer *payload)
@@ -1722,9 +1883,14 @@ message::AddHub Hub::addHubForSelf() const
 {
     auto hub = make.message<message::AddHub>(m_hubId, m_name);
     hub.setNumRanks(m_localRanks);
-    hub.setDestId(Id::ForBroadcast);
+    //hub.setDestId(Id::ForBroadcast);
     hub.setPort(m_port);
     hub.setDataPort(m_dataProxy->port());
+    if (m_dataProxy->port() > 0) {
+        hub.setDataManagerPort(m_dataProxy->port() + 1);
+    } else {
+        hub.setDataManagerPort(m_port + 1);
+    }
     hub.setLoginName(vistle::getLoginName());
     hub.setRealName(vistle::getRealName());
     hub.setHasUserInterface(m_hasUi);
@@ -1746,6 +1912,10 @@ message::AddHub Hub::addHubForSelf() const
 bool Hub::hubReady()
 {
     assert(m_proxyOnly || m_managerConnected);
+    assert(m_uiManager.isLocked());
+
+    std::unique_lock unlocker(m_uiManager);
+
     if (m_isMaster) {
         m_ready = true;
 
@@ -1816,11 +1986,6 @@ bool Hub::hubReady()
         m_slavesToConnect.clear();
 
         if (!processStartupScripts() || !processScript()) {
-            initiateQuit();
-            auto q = make.message<message::Quit>();
-            sendSlaves(q);
-            sendManager(q);
-            handleMessage(q);
             return false;
         }
 
@@ -1830,6 +1995,11 @@ bool Hub::hubReady()
             msg.setDestId(message::Id::Broadcast);
             sendUi(msg);
             return true;
+        }
+
+        if (m_quitAfterExecute) {
+            std::cerr << "quitting..." << std::endl;
+            return false;
         }
     } else {
         auto hub = addHubForSelf();
@@ -1858,9 +2028,10 @@ bool Hub::hubReady()
         }
         lock.unlock();
 
-        m_stateTracker.handle(hub, nullptr, true);
+        auto pl = message::addPayload(hub, m_addHubPayload);
+        m_stateTracker.handle(hub, &pl, true);
 
-        if (!sendMaster(hub)) {
+        if (!sendMaster(hub, &pl)) {
             return false;
         }
         m_ready = true;
@@ -1874,20 +2045,7 @@ bool Hub::handleMessage(const message::Message &recv, Hub::socket_ptr sock, cons
 {
     using namespace vistle::message;
 
-    if (m_numRunningModules > 0 && m_stateTracker.getNumRunning() == 0) {
-        m_numRunningModules = 0;
-        if (m_lastModuleQuitAction) {
-            CERR << "executing lastModuleQuitAction... " << std::flush;
-            if (m_lastModuleQuitAction()) {
-                std::cerr << "ok";
-            } else {
-                std::cerr << "ERROR";
-            }
-            std::cerr << std::endl;
-            m_lastModuleQuitAction = nullptr;
-        }
-    }
-    m_numRunningModules = m_stateTracker.getNumRunning();
+    checkLastModuleQuit();
 
     message::Buffer buf(recv);
     Message &msg = buf;
@@ -1904,761 +2062,765 @@ bool Hub::handleMessage(const message::Message &recv, Hub::socket_ptr sock, cons
     if (senderType == Identify::UI)
         msg.setSenderId(m_hubId);
 
-    switch (msg.type()) {
-    case message::TRACE: {
-        auto &mm = msg.as<Trace>();
-        CERR << "handle Trace: " << mm << std::endl;
-        if (mm.module() == m_hubId || !(Id::isHub(mm.module()) || Id::isModule(mm.module()))) {
-            if (mm.on())
-                m_traceMessages = mm.messageType();
-            else
-                m_traceMessages = message::INVALID;
-            m_dataProxy->setTrace(m_traceMessages);
-        }
-        break;
-    }
-    case message::CLOSECONNECTION: {
-        auto &mm = msg.as<CloseConnection>();
-        CERR << "remote closes socket - reason: " << mm.reason() << std::endl;
-        removeSocket(sock);
-        if (senderType == Identify::HUB || senderType == Identify::MANAGER) {
-            CERR << "terminating." << std::endl;
-            emergencyQuit();
-            initiateQuit();
-            return false;
-        }
-        return true;
-        break;
-    }
-    default: {
-        break;
-    }
-    }
-
-    if (msg.destId() == Id::ForBroadcast) {
-        if (m_isMaster) {
-            msg.setDestId(Id::Broadcast);
-        } else {
-            return sendMaster(msg, payload);
-        }
-    }
-
-    switch (msg.type()) {
-    case message::IDENTIFY: {
-        auto &id = static_cast<const Identify &>(msg);
-        if (m_verbose >= Verbosity::Manager) {
-            CERR << "ident msg: " << id.identity() << std::endl;
-        }
-        if (id.identity() == Identify::REQUEST) {
-            if (senderType == Identify::REMOTEBULKDATA) {
-                Identify reply(id, Identify::REMOTEBULKDATA, m_hubId);
-                reply.computeMac();
-                sendMessage(sock, reply);
-            } else if (senderType == Identify::LOCALBULKDATA) {
-                Identify reply(id, Identify::LOCALBULKDATA, -1);
-                reply.computeMac();
-                sendMessage(sock, reply);
-            } else if (m_isMaster) {
-                Identify reply(id, Identify::HUB, m_name);
-                reply.computeMac();
-                sendMessage(sock, reply);
-            } else {
-                Identify reply(id, Identify::SLAVEHUB, m_name);
-                reply.computeMac();
-                sendMessage(sock, reply);
+    try {
+        switch (msg.type()) {
+        case message::TRACE: {
+            auto &mm = msg.as<Trace>();
+            CERR << "handle Trace: " << mm << std::endl;
+            if (mm.module() == m_hubId || !(Id::isHub(mm.module()) || Id::isModule(mm.module()))) {
+                if (mm.on())
+                    m_traceMessages = mm.messageType();
+                else
+                    m_traceMessages = message::INVALID;
+                m_dataProxy->setTrace(m_traceMessages);
             }
             break;
         }
-        if (id.identity() != Identify::UNKNOWN && id.identity() != Identify::REQUEST) {
-            std::unique_lock<std::mutex> lock(m_socketMutex);
-            auto it = m_sockets.find(sock);
-            assert(it != m_sockets.end());
-            if (it != m_sockets.end())
-                it->second = id.identity();
-        }
-        if (!id.verifyMac()) {
-            CERR << "message authentication failed" << std::endl;
-            auto close = make.message<message::CloseConnection>("message authentication failed");
-            sendMessage(sock, close);
-            break;
-        }
-        switch (id.identity()) {
-        case Identify::MANAGER: {
-            assert(!m_managerConnected);
-            m_managerConnected = true;
-            m_localRanks = id.numRanks();
-            m_localManagerRank0Pid = id.pid();
-            m_dataProxy->setNumRanks(id.numRanks());
-            m_dataProxy->setBoostArchiveVersion(id.boost_archive_version());
-            m_dataProxy->setIndexSize(id.indexSize());
-            m_dataProxy->setScalarSize(id.scalarSize());
-            if (m_verbose >= Verbosity::Normal) {
-                CERR << "manager connected with " << m_localRanks << " ranks" << std::endl;
+        case message::CLOSECONNECTION: {
+            auto &mm = msg.as<CloseConnection>();
+            CERR << "remote closes socket - reason: " << mm.reason() << std::endl;
+            removeSocket(sock);
+            if (senderType == Identify::HUB || senderType == Identify::MANAGER) {
+                CERR << "terminating." << std::endl;
+                emergencyQuit();
+                initiateQuit();
+                return false;
             }
-
-            if (m_verbose >= Verbosity::ManagerMessages) {
-                sendMessage(sock, make.message<message::Trace>(message::Id::Broadcast, message::ANY, true));
-            }
-
-            if (m_hubId == Id::MasterHub) {
-                auto master = addHubForSelf();
-                master.setDestId(Id::Broadcast);
-                if (m_verbose >= Verbosity::Manager) {
-                    CERR << "principal hub: " << master << std::endl;
-                }
-                m_stateTracker.handle(master, nullptr);
-                sendUi(master);
-            }
-
-            if (m_hubId != Id::Invalid) {
-                auto set = make.message<message::SetId>(m_hubId);
-                sendMessage(sock, set);
-                if (message::Id::isHub(m_hubId)) {
-                    auto state = m_stateTracker.getLockedState();
-                    for (auto &m: state.messages) {
-                        sendMessage(sock, m.message, m.payload.get());
-                    }
-                }
-                if (!hubReady()) {
-                    m_uiManager.lockUi(false);
-                    return false;
-                }
-            }
-            m_uiManager.lockUi(false);
-            if (!m_snapshotFile.empty()) {
-                //handleMessage(make.message<Quit>());
-            }
-            break;
-        }
-        case Identify::UI: {
-            m_uiManager.addClient(sock);
-            break;
-        }
-        case Identify::HUB: {
-            if (m_isMaster) {
-                CERR << "refusing connection from other master hub" << std::endl;
-                auto close = make.message<CloseConnection>("refusing connection from other master hub");
-                sendMessage(sock, close);
-                return true;
-            }
-            assert(!m_isMaster);
-            CERR << "master hub connected" << std::endl;
-            break;
-        }
-        case Identify::SLAVEHUB: {
-            if (!m_isMaster) {
-                CERR << "refusing connection from other slave hub, connect directly to a master" << std::endl;
-                auto close = make.message<CloseConnection>("refusing connection from other slave hub");
-                sendMessage(sock, close);
-                return true;
-            }
-            assert(m_isMaster);
-            CERR << "slave hub '" << id.name() << "' connected" << std::endl;
-            addSlave(id.name(), sock);
-            break;
-        }
-        case Identify::LOCALBULKDATA:
-        case Identify::REMOTEBULKDATA: {
-            m_dataProxy->addSocket(id, sock);
-            removeSocket(sock, false);
-            break;
-        }
-        case Identify::TUNNEL: {
-            m_tunnelManager.addSocket(id, sock);
-            removeSocket(sock, false);
+            return true;
             break;
         }
         default: {
-            CERR << "invalid identity: " << id.identity() << std::endl;
             break;
         }
         }
-        return true;
-    }
-    case message::ADDHUB: {
-        auto &mm = static_cast<const AddHub &>(msg);
-        auto add = mm;
-        CERR << "received AddHub: " << add << std::endl;
-        if (m_isMaster) {
-            auto it = m_slaves.find(add.id());
-            if (it == m_slaves.end()) {
-                std::cerr << "ignoring for unknown slave: " << msg << std::endl;
+
+        if (msg.destId() == Id::ForBroadcast) {
+            if (m_isMaster) {
+                msg.setDestId(Id::Broadcast);
+            } else {
+                return sendMaster(msg, payload);
+            }
+        }
+
+        switch (msg.type()) {
+        case message::IDENTIFY: {
+            const auto &id = msg.as<Identify>();
+
+            if (m_verbose >= Verbosity::Manager) {
+                CERR << "ident msg: " << id.identity() << std::endl;
+            }
+            if (id.identity() == Identify::REQUEST) {
+                if (senderType == Identify::REMOTEBULKDATA) {
+                    Identify reply(id, Identify::REMOTEBULKDATA, m_hubId);
+                    reply.computeMac();
+                    sendMessage(sock, reply);
+                } else if (senderType == Identify::LOCALBULKDATA) {
+                    Identify reply(id, Identify::LOCALBULKDATA, -1);
+                    reply.computeMac();
+                    sendMessage(sock, reply);
+                } else if (m_isMaster) {
+                    Identify reply(id, Identify::HUB, m_name);
+                    reply.computeMac();
+                    sendMessage(sock, reply);
+                } else {
+                    Identify reply(id, Identify::SLAVEHUB, m_name);
+                    reply.computeMac();
+                    sendMessage(sock, reply);
+                }
                 break;
             }
-            auto &slave = it->second;
-            slaveReady(slave);
-        } else {
-            if (add.id() == Id::MasterHub) {
-                CERR << "received AddHub for master with " << add.numRanks() << " ranks";
-                if (add.hasAddress()) {
-                    std::cerr << ", address is " << add.address() << std::endl;
-                } else {
-                    add.setAddress(m_masterSocket->remote_endpoint().address());
-                    std::cerr << ", using address " << add.address() << std::endl;
+            if (id.identity() != Identify::UNKNOWN && id.identity() != Identify::REQUEST) {
+                std::unique_lock<std::mutex> lock(m_socketMutex);
+                auto it = m_sockets.find(sock);
+                assert(it != m_sockets.end());
+                if (it != m_sockets.end())
+                    it->second = id.identity();
+            }
+            if (!id.verifyMac()) {
+                CERR << "message authentication failed" << std::endl;
+                auto close = make.message<message::CloseConnection>("message authentication failed");
+                sendMessage(sock, close);
+                break;
+            }
+            switch (id.identity()) {
+            case Identify::MANAGER: {
+                assert(!m_managerConnected);
+                m_managerConnected = true;
+                m_localRanks = id.numRanks();
+                m_localManagerRank0Pid = id.pid();
+                m_dataProxy->setNumRanks(id.numRanks());
+                m_dataProxy->setBoostArchiveVersion(id.boost_archive_version());
+                m_dataProxy->setIndexSize(id.indexSize());
+                m_dataProxy->setScalarSize(id.scalarSize());
+                m_addHubPayload = getPayload<AddHub::Payload>(*payload);
+                if (m_verbose >= Verbosity::Normal) {
+                    CERR << "manager connected with " << m_localRanks << " ranks" << std::endl;
+                }
+
+                if (m_verbose >= Verbosity::ManagerMessages) {
+                    sendMessage(sock, make.message<message::Trace>(message::Id::Broadcast, message::ANY, true));
+                }
+
+                if (m_hubId == Id::MasterHub) {
+                    auto master = addHubForSelf();
+                    master.setDestId(Id::Broadcast);
+                    if (m_verbose >= Verbosity::Manager) {
+                        CERR << "principal hub: " << master << std::endl;
+                    }
+                    auto pl = message::addPayload(master, m_addHubPayload);
+                    m_stateTracker.handle(master, &pl);
+                    sendUi(master, message::Id::Broadcast, &pl);
+                }
+
+                if (m_hubId != Id::Invalid) {
+                    auto set = make.message<message::SetId>(m_hubId);
+                    sendMessage(sock, set);
+                    if (message::Id::isHub(m_hubId)) {
+                        auto state = m_stateTracker.getLockedState();
+                        for (auto &m: state.messages) {
+                            sendMessage(sock, m.message, m.payload.get());
+                        }
+                    }
+                    if (!hubReady()) {
+                        return false;
+                    }
+                }
+                if (!m_snapshotFile.empty()) {
+                    //handleMessage(make.message<Quit>());
+                }
+                break;
+            }
+            case Identify::UI: {
+                m_uiManager.addClient(sock);
+                break;
+            }
+            case Identify::HUB: {
+                if (m_isMaster) {
+                    CERR << "refusing connection from other master hub" << std::endl;
+                    auto close = make.message<CloseConnection>("refusing connection from other master hub");
+                    sendMessage(sock, close);
+                    return true;
+                }
+                assert(!m_isMaster);
+                CERR << "master hub connected" << std::endl;
+                break;
+            }
+            case Identify::SLAVEHUB: {
+                if (!m_isMaster) {
+                    CERR << "refusing connection from other slave hub, connect directly to a master" << std::endl;
+                    auto close = make.message<CloseConnection>("refusing connection from other slave hub");
+                    sendMessage(sock, close);
+                    return true;
+                }
+                assert(m_isMaster);
+                CERR << "slave hub '" << id.name() << "' connected" << std::endl;
+                addSlave(id.name(), sock);
+                break;
+            }
+            case Identify::LOCALBULKDATA:
+            case Identify::REMOTEBULKDATA: {
+                m_dataProxy->addSocket(id, sock);
+                removeSocket(sock, false);
+                break;
+            }
+            case Identify::TUNNEL: {
+                m_tunnelManager.addSocket(id, sock);
+                removeSocket(sock, false);
+                break;
+            }
+            default: {
+                CERR << "invalid identity: " << id.identity() << std::endl;
+                break;
+            }
+            }
+            return true;
+        }
+        case message::ADDHUB: {
+            const auto &mm = msg.as<AddHub>();
+            auto addPl = getPayload<AddHub::Payload>(*payload);
+            auto add = mm;
+            CERR << "received AddHub: " << add << std::endl;
+            if (m_isMaster) {
+                auto it = m_slaves.find(add.id());
+                if (it == m_slaves.end()) {
+                    std::cerr << "ignoring for unknown slave: " << msg << std::endl;
+                    break;
+                }
+                auto &slave = it->second;
+                slaveReady(slave);
+            } else {
+                if (add.id() == Id::MasterHub) {
+                    CERR << "received AddHub for master with " << add.numRanks() << " ranks";
+                    if (add.hasAddress()) {
+                        std::cerr << ", address is " << add.address() << std::endl;
+                    } else {
+                        add.setAddress(m_masterSocket->remote_endpoint().address());
+                        std::cerr << ", using address " << add.address() << std::endl;
+                    }
                 }
             }
-        }
-        std::unique_lock<std::mutex> guard(m_outstandingDataConnectionMutex);
-        auto it = m_outstandingDataConnections.find(add);
-        if (it == m_outstandingDataConnections.end()) {
-            m_outstandingDataConnections[add] =
-                std::async(std::launch::async, [this, add]() { return m_dataProxy->connectRemoteData(add); });
-        } else {
-            CERR << "already connecting to hub " << add.id() << ":" << add << std::endl;
-        }
-        guard.unlock();
-
-        m_stateTracker.handle(add, nullptr, true);
-        sendManager(add, Id::LocalHub);
-        sendUi(add);
-        if (m_isMaster) {
-            sendSlaves(add);
-        }
-        break;
-    }
-    case message::CONNECT: {
-        auto &mm = static_cast<const message::Connect &>(msg);
-        return handleConnectOrDisconnect(mm);
-    }
-    case message::DISCONNECT: {
-        auto &mm = static_cast<const message::Disconnect &>(msg);
-        return handleConnectOrDisconnect(mm);
-    }
-    case MODULEEXIT: {
-        auto &exit = msg.as<ModuleExit>();
-        handlePriv(exit);
-        break;
-    }
-    case KILL: {
-        auto &kill = msg.as<Kill>();
-        handlePriv(kill);
-        break;
-    }
-    default:
-        break;
-    }
-
-    const int dest = idToHub(msg.destId());
-    const int sender = idToHub(msg.senderId());
-
-    {
-        bool mgr = false, ui = false, master = false, slave = false;
-
-        if (m_hubId == Id::MasterHub) {
-            if (msg.destId() == Id::ForBroadcast)
-                msg.setDestId(Id::Broadcast);
-        }
-        bool track = Router::the().toTracker(msg, senderType) && msg.type() != message::ADDHUB;
-        m_stateTracker.handle(msg, payload ? payload->data() : nullptr, payload ? payload->size() : 0, track);
-
-        if (Router::the().toManager(msg, senderType, sender) || (Id::isModule(msg.destId()) && dest == m_hubId)) {
-            sendManager(msg, Id::LocalHub, payload);
-            mgr = true;
-        }
-        if (Router::the().toUi(msg, senderType)) {
-            sendUi(msg, Id::Broadcast, payload);
-            ui = true;
-        }
-        if (Id::isModule(msg.destId()) && !Id::isHub(dest)) {
-            CERR << "failed to translate module id " << msg.destId() << " to hub: " << msg << std::endl;
-        } else if (!Id::isHub(dest)) {
-            if (Router::the().toMasterHub(msg, senderType, sender)) {
-                sendMaster(msg, payload);
-                master = true;
+            std::unique_lock<std::mutex> guard(m_outstandingDataConnectionMutex);
+            auto it = m_outstandingDataConnections.find(add);
+            if (it == m_outstandingDataConnections.end()) {
+                m_outstandingDataConnections[add].fut = std::async(
+                    std::launch::async, [this, add, addPl]() { return m_dataProxy->connectRemoteData(add, addPl); });
+                if (payload) {
+                    m_outstandingDataConnections[add].payload = std::make_shared<buffer>(*payload);
+                }
+            } else {
+                CERR << "already connecting to hub " << add.id() << ":" << add << std::endl;
             }
-            if (Router::the().toSlaveHub(msg, senderType, sender)) {
-                sendSlaves(msg, msg.destId() == Id::Broadcast /* return to sender */, payload);
-                slave = true;
+            guard.unlock();
+
+            auto pl = addPayload<AddHub::Payload>(add, addPl);
+            m_stateTracker.handle(add, &pl, true);
+            sendManager(add, Id::LocalHub, &pl);
+            sendUi(add, message::Id::Broadcast, &pl);
+            if (m_isMaster) {
+                sendSlaves(add, true, &pl);
             }
-            assert(!(slave && master));
-        } else {
-            if (dest != m_hubId) {
-                if (m_isMaster) {
-                    sendHub(dest, msg, payload);
-                    //sendSlaves(msg);
-                    slave = true;
-                } else if (sender == m_hubId) {
+            break;
+        }
+        case message::CONNECT: {
+            auto &connect = msg.as<message::Connect>();
+            return handleConnectOrDisconnect(connect);
+        }
+        case message::DISCONNECT: {
+            auto &disconnect = msg.as<message::Disconnect>();
+            return handleConnectOrDisconnect(disconnect);
+        }
+        case MODULEEXIT: {
+            auto &exit = msg.as<ModuleExit>();
+            handlePriv(exit);
+            break;
+        }
+        case KILL: {
+            auto &kill = msg.as<Kill>();
+            handlePriv(kill);
+            break;
+        }
+        default:
+            break;
+        }
+
+        const int dest = idToHub(msg.destId());
+        const int sender = idToHub(msg.senderId());
+
+        {
+            bool mgr = false, ui = false, master = false, slave = false;
+
+            if (m_hubId == Id::MasterHub) {
+                if (msg.destId() == Id::ForBroadcast)
+                    msg.setDestId(Id::Broadcast);
+            }
+            bool track = Router::the().toTracker(msg, senderType) && msg.type() != message::ADDHUB;
+            m_stateTracker.handle(msg, payload ? payload->data() : nullptr, payload ? payload->size() : 0, track);
+
+            if (Router::the().toManager(msg, senderType, sender) || (Id::isModule(msg.destId()) && dest == m_hubId)) {
+                sendManager(msg, Id::LocalHub, payload);
+                mgr = true;
+            }
+            if (Router::the().toUi(msg, senderType)) {
+                sendUi(msg, Id::Broadcast, payload);
+                ui = true;
+            }
+            if (Id::isModule(msg.destId()) && !Id::isHub(dest)) {
+                CERR << "failed to translate module id " << msg.destId() << " to hub: " << msg << std::endl;
+            } else if (!Id::isHub(dest)) {
+                if (Router::the().toMasterHub(msg, senderType, sender)) {
                     sendMaster(msg, payload);
                     master = true;
                 }
-            }
-        }
-
-        if (m_traceMessages == message::ANY || msg.type() == m_traceMessages ||
-            (msg.type() == message::SPAWN && m_verbose >= Verbosity::Manager)
-#ifdef DEBUG_DISTRIBUTED
-            || msg.type() == message::ADDOBJECT || msg.type() == message::ADDOBJECTCOMPLETED
-#endif
-        ) {
-            if (track)
-                std::cerr << "t";
-            else
-                std::cerr << ".";
-            if (mgr)
-                std::cerr << "m";
-            else
-                std::cerr << ".";
-            if (ui)
-                std::cerr << "u";
-            else
-                std::cerr << ".";
-            if (slave) {
-                std::cerr << "s";
-            } else if (master) {
-                std::cerr << "M";
-            } else
-                std::cerr << ".";
-            std::cerr << " " << msg << std::endl;
-        }
-    }
-
-    if (Router::the().toHandler(msg, senderType)) {
-        switch (msg.type()) {
-        case message::CREATEMODULECOMPOUND: {
-            if (!payload || payload->empty()) {
-                std::cerr << "missing payload for CREATEMODULECOMPOUND message!" << std::endl;
-                break;
-            }
-            ModuleCompound comp(msg.as<message::CreateModuleCompound>(), *payload);
-#ifdef HAVE_PYTHON
-            moduleCompoundToFile(comp);
-#endif
-            comp.send(std::bind(&Hub::sendManager, this, std::placeholders::_1, message::Id::LocalHub,
-                                std::placeholders::_2));
-            break;
-        }
-
-        case message::LOADWORKFLOW: {
-            auto &load = msg.as<LoadWorkflow>();
-            handlePriv(load);
-            break;
-        }
-
-        case message::SAVEWORKFLOW: {
-            auto &save = msg.as<SaveWorkflow>();
-            handlePriv(save);
-            break;
-        }
-
-        case message::SPAWN: {
-            auto &spawn = static_cast<const Spawn &>(msg);
-            handlePriv(spawn);
-            break;
-        }
-
-        case message::SETNAME: {
-            auto &setname = static_cast<const SetName &>(msg);
-            handlePriv(setname);
-            break;
-        }
-
-        case message::ADDHUB: {
-            auto &add = static_cast<const AddHub &>(msg);
-            if (m_isMaster && add.hasUserInterface()) {
-                std::map<int, std::string> toMirror;
-                for (const auto &it: m_stateTracker.runningMap) {
-                    const auto &m = it.second;
-                    if (m.mirrorOfId == m.id) {
-                        toMirror[m.id] = m.name;
-                    }
+                if (Router::the().toSlaveHub(msg, senderType, sender)) {
+                    sendSlaves(msg, msg.destId() == Id::Broadcast /* return to sender */, payload);
+                    slave = true;
                 }
-
-                for (auto &m: toMirror) {
-                    spawnMirror(add.id(), m.second, m.first);
-                }
-            }
-            break;
-        }
-
-        case message::ADDPARAMETER: {
-            auto addParam = msg.as<message::AddParameter>();
-            if (!m_isMaster) {
-                // set up parameter connections on master hub
-                break;
-            }
-            if (addParam.destId() == settings.id()) {
-                settings.handleMessage(addParam);
-            }
-            int id = addParam.senderId();
-            if (m_stateTracker.getMirrorId(id) != id) {
-                // connect parameters of mirrored instances to original parameter only
-                handleQueue();
-                break;
-            }
-            auto pn = addParam.getName();
-            auto mirrors = m_stateTracker.getMirrors(id);
-            for (auto &m: mirrors) {
-                if (m == id) {
-                    // skip connection to self
-                    continue;
-                }
-                auto con = message::Connect(id, pn, m, pn);
-                handleMessage(con);
-            }
-
-            break;
-        }
-
-        case message::REMOVEPARAMETER: {
-            if (!m_isMaster) {
-                // set up parameter connections on master hub
-                break;
-            }
-
-            auto removeParam = msg.as<message::RemoveParameter>();
-            if (removeParam.destId() == session.id()) {
-                session.handleMessage(removeParam);
-            }
-            if (removeParam.destId() == settings.id()) {
-                settings.handleMessage(removeParam);
-            }
-            if (removeParam.destId() == params.id()) {
-                params.handleMessage(removeParam);
-            }
-            break;
-        }
-
-        case message::SETPARAMETER: {
-            auto setParam = msg.as<message::SetParameter>();
-
-            if (setParam.destId() == session.id()) {
-                session.handleMessage(setParam);
-            }
-
-            if (setParam.destId() == settings.id()) {
-                settings.handleMessage(setParam);
-            }
-
-            if (setParam.destId() == params.id()) {
-                params.handleMessage(setParam);
-            }
-
-            if (Id::isModule(setParam.destId())) {
-                const std::string name = setParam.getName();
-                if (name == "_position" || name == "_layer") {
-                    // for old workflows
-                    int id = setParam.destId();
-                    std::string suffix = "[" + std::to_string(id) + "]";
-                    std::string nname = name.substr(1) + suffix;
-                    auto nparam = setParam;
-                    nparam.setName(nname);
-                    nparam.setDestId(Id::Vistle);
-                    session.handleMessage(nparam);
-                }
-            }
-
-            updateLinkedParameters(setParam);
-            break;
-        }
-        case message::SPAWNPREPARED: {
-            auto &spawn = static_cast<const SpawnPrepared &>(msg);
-            if (spawn.isNotification()) {
-                auto it = m_sendAfterSpawn.find(spawn.spawnId());
-                if (it != m_sendAfterSpawn.end()) {
-                    for (auto &m: it->second) {
-                        handleMessage(m);
-                    }
-                    m_sendAfterSpawn.erase(it);
-                }
+                assert(!(slave && master));
             } else {
-#ifndef MODULE_THREAD
-                assert(spawn.hubId() == m_hubId);
-                assert(m_ready);
-
-                bool isCover = spawn.getName() == std::string("COVER");
-                if (m_coverIsManager && isCover) {
-                    CERR << "assuming that COVER running cluster manager loads Vistle plugin" << std::endl;
-                } else {
-                    if (const AvailableModule *mod = findModule({spawn.hubId(), spawn.getName()})) {
-                        spawnModule(mod->path(), spawn.getName(), spawn.spawnId());
-                    } else {
-                        if (spawn.hubId() == m_hubId) {
-                            std::stringstream str;
-                            str << "refusing to spawn " << spawn.getName() << ":" << spawn.spawnId()
-                                << ": not in list of available modules";
-                            sendError(str.str());
-                            auto ex = make.message<message::ModuleExit>();
-                            ex.setSenderId(spawn.spawnId());
-                            sendManager(ex);
-                        }
+                if (dest != m_hubId) {
+                    if (m_isMaster) {
+                        sendHub(dest, msg, payload);
+                        //sendSlaves(msg);
+                        slave = true;
+                    } else if (sender == m_hubId) {
+                        sendMaster(msg, payload);
+                        master = true;
                     }
                 }
-#endif
             }
-            break;
+
+            if (m_traceMessages == message::ANY || msg.type() == m_traceMessages ||
+                (msg.type() == message::SPAWN && m_verbose >= Verbosity::Manager)
+#ifdef DEBUG_DISTRIBUTED
+                || msg.type() == message::ADDOBJECT || msg.type() == message::ADDOBJECTCOMPLETED
+#endif
+            ) {
+                CERR;
+                if (track)
+                    std::cerr << "t";
+                else
+                    std::cerr << ".";
+                if (mgr)
+                    std::cerr << "m";
+                else
+                    std::cerr << ".";
+                if (ui)
+                    std::cerr << "u";
+                else
+                    std::cerr << ".";
+                if (slave) {
+                    std::cerr << "s";
+                } else if (master) {
+                    std::cerr << "M";
+                } else
+                    std::cerr << ".";
+                std::cerr << " " << msg << std::endl;
+            }
         }
 
-        case message::DEBUG: {
-            auto &debug = msg.as<message::Debug>();
-            int modId = debug.getModule();
-            auto req = debug.getRequest();
-            switch (req) {
-            case Debug::AttachDebugger: {
-                if (idToHub(modId) != m_hubId) {
-                    std::stringstream str;
-                    str << "Not trying to debug non-local module id " << modId;
-                    sendError(str.str());
+        checkLastModuleQuit();
+
+        if (Router::the().toHandler(msg, senderType)) {
+            switch (msg.type()) {
+            case message::CREATEMODULECOMPOUND: {
+                if (!payload || payload->empty()) {
+                    std::cerr << "missing payload for CREATEMODULECOMPOUND message!" << std::endl;
                     break;
                 }
-#ifdef VISTLE_USE_FMT
-                fmt::dynamic_format_arg_store<fmt::format_context> nargs;
-                {
-                    unsigned long rank0pid = 0;
-                    if (modId == m_hubId) {
-                        rank0pid = m_localManagerRank0Pid;
-                    } else {
-                        auto it = m_stateTracker.runningMap.find(modId);
-                        if (it != m_stateTracker.runningMap.end()) {
-                            const auto &mod = it->second;
-                            rank0pid = mod.rank0Pid;
+                ModuleCompound comp(msg.as<message::CreateModuleCompound>(), *payload);
+#ifdef HAVE_PYTHON
+                moduleCompoundToFile(comp);
+#endif
+                comp.send(std::bind(&Hub::sendManager, this, std::placeholders::_1, message::Id::LocalHub,
+                                    std::placeholders::_2));
+                break;
+            }
+
+            case message::LOADWORKFLOW: {
+                auto &load = msg.as<LoadWorkflow>();
+                handlePriv(load);
+                break;
+            }
+
+            case message::SAVEWORKFLOW: {
+                auto &save = msg.as<SaveWorkflow>();
+                handlePriv(save);
+                break;
+            }
+
+            case message::SPAWN: {
+                auto &spawn = msg.as<Spawn>();
+                handlePriv(spawn);
+                break;
+            }
+
+            case message::SETNAME: {
+                auto &setname = msg.as<SetName>();
+                handlePriv(setname);
+                break;
+            }
+
+            case message::ADDHUB: {
+                const auto &add = msg.as<AddHub>();
+                if (m_isMaster && add.hasUserInterface()) {
+                    std::map<int, std::string> toMirror;
+                    std::map<int, int> blueprintIds;
+                    for (const auto &it: m_stateTracker.runningMap) {
+                        const auto &m = it.second;
+                        if (m.mirrorOfId == m.id) {
+                            toMirror[m.id] = m.name;
                         }
                     }
-                    if (rank0pid == 0) {
+
+                    for (auto &m: toMirror) {
+                        spawnMirror(add.id(), m.second, m.first, blueprintIds[m.first]);
+                    }
+                }
+                break;
+            }
+
+            case message::ADDPARAMETER: {
+                auto addParam = msg.as<message::AddParameter>();
+                if (!m_isMaster) {
+                    // set up parameter connections on master hub
+                    break;
+                }
+                if (addParam.destId() == settings.id()) {
+                    settings.handleMessage(addParam);
+                }
+                int id = addParam.senderId();
+                if (m_stateTracker.getMirrorId(id) != id) {
+                    // connect parameters of mirrored instances to original parameter only
+                    handleQueue();
+                    break;
+                }
+                auto pn = addParam.getName();
+                auto mirrors = m_stateTracker.getMirrors(id);
+                for (auto &m: mirrors) {
+                    if (m == id) {
+                        // skip connection to self
+                        continue;
+                    }
+                    auto con = message::Connect(id, pn, m, pn);
+                    handleMessage(con);
+                }
+
+                break;
+            }
+
+            case message::REMOVEPARAMETER: {
+                if (!m_isMaster) {
+                    // set up parameter connections on master hub
+                    break;
+                }
+
+                auto removeParam = msg.as<message::RemoveParameter>();
+                if (removeParam.destId() == session.id()) {
+                    session.handleMessage(removeParam);
+                }
+                if (removeParam.destId() == settings.id()) {
+                    settings.handleMessage(removeParam);
+                }
+                if (removeParam.destId() == params.id()) {
+                    params.handleMessage(removeParam);
+                }
+                break;
+            }
+
+            case message::SETPARAMETER: {
+                auto setParam = msg.as<message::SetParameter>();
+                handlePriv(setParam);
+
+                break;
+            }
+            case message::SPAWNPREPARED: {
+                const auto &spawn = msg.as<SpawnPrepared>();
+                if (spawn.isNotification()) {
+                    auto it = m_sendAfterSpawn.find(spawn.spawnId());
+                    if (it != m_sendAfterSpawn.end()) {
+                        for (auto &m: it->second) {
+                            handleMessage(m);
+                        }
+                        m_sendAfterSpawn.erase(it);
+                    }
+                } else {
+#ifndef MODULE_THREAD
+                    assert(spawn.hubId() == m_hubId);
+                    assert(m_ready);
+
+                    bool isCover = spawn.getName() == std::string("COVER");
+                    if (m_coverIsManager && isCover) {
+                        CERR << "assuming that COVER running cluster manager loads Vistle plugin" << std::endl;
+                    } else {
+                        if (const AvailableModule *mod = findModule({spawn.hubId(), spawn.getName()})) {
+                            spawnModule(mod->path(), spawn.getName(), spawn.spawnId());
+                        } else {
+                            if (spawn.hubId() == m_hubId) {
+                                std::stringstream str;
+                                str << "refusing to spawn " << spawn.getName() << ":" << spawn.spawnId()
+                                    << ": not in list of available modules";
+                                sendError(str.str());
+                                auto ex = make.message<message::ModuleExit>();
+                                ex.setSenderId(spawn.spawnId());
+                                sendManager(ex);
+                            }
+                        }
+                    }
+#endif
+                }
+                break;
+            }
+
+            case message::DEBUG: {
+                auto &debug = msg.as<message::Debug>();
+                int modId = debug.getModule();
+                auto req = debug.getRequest();
+                switch (req) {
+                case Debug::AttachDebugger: {
+                    if (idToHub(modId) != m_hubId) {
                         std::stringstream str;
-                        str << "Did not find PID of process to attach to for id " << modId;
+                        str << "Not trying to debug non-local module id " << modId;
                         sendError(str.str());
                         break;
                     }
-                    nargs.push_back(fmt::arg("rank0pid", rank0pid));
-                }
-                {
+#ifdef VISTLE_USE_FMT
+                    fmt::dynamic_format_arg_store<fmt::format_context> nargs;
+                    {
+                        unsigned long rank0pid = 0;
+                        if (modId == m_hubId) {
+                            rank0pid = m_localManagerRank0Pid;
+                        } else {
+                            auto it = m_stateTracker.runningMap.find(modId);
+                            if (it != m_stateTracker.runningMap.end()) {
+                                const auto &mod = it->second;
+                                rank0pid = mod.rank0Pid;
+                            }
+                        }
+                        if (rank0pid == 0) {
+                            std::stringstream str;
+                            str << "Did not find PID of process to attach to for id " << modId;
+                            sendError(str.str());
+                            break;
+                        }
+                        nargs.push_back(fmt::arg("rank0pid", rank0pid));
+                    }
+                    {
 #ifdef MODULE_THREAD
-                    modId = 0;
+                        modId = Process::Manager;
 #endif
-                    long mpipid = 0;
+                        long mpipid = 0;
 #ifdef VISTLE_USE_MPI
-                    bool found = false;
-                    std::unique_lock<std::mutex> guard(m_processMutex);
-                    for (auto &p: m_processMap) {
-                        if (p.second == modId) {
-                            found = true;
-                            mpipid = p.first->id();
+                        bool found = false;
+                        std::unique_lock<std::mutex> guard(m_processMutex);
+                        for (auto &p: m_processMap) {
+                            if (p.second == modId) {
+                                found = true;
+                                mpipid = p.first->id();
+                                break;
+                            }
+                        }
+                        guard.unlock();
+                        if (!found) {
+                            std::stringstream str;
+                            str << "Did not find launcher PID to debug module id " << modId << " on " << m_name;
+                            sendError(str.str());
+                            break;
+                        }
+#endif
+                        nargs.push_back(fmt::arg("mpipid", mpipid));
+                    }
+                    if (auto home = getenv("HOME")) {
+                        nargs.push_back(fmt::arg("home", home));
+                    } else {
+                        sendError("HOME environment variable not set");
+                        break;
+                    }
+                    if (auto user = getenv("USER")) {
+                        nargs.push_back(fmt::arg("user", user));
+                    } else {
+                        sendError("USER environment variable not set");
+                        break;
+                    }
+
+                    decltype(m_config->array<std::string>("", "", "")) arr;
+                    if (!m_hasUi) {
+                        std::string suffix = "_batch";
+                        arr = m_config->array<std::string>("system", "debugger", platform + suffix);
+                        if (arr->size() == 0 && !platform_fallback.empty()) {
+                            arr = m_config->array<std::string>("system", "debugger", platform_fallback + suffix);
+                        }
+                    }
+                    if (m_hasUi || arr->size() == 0) {
+                        arr.reset();
+                        arr = m_config->array<std::string>("system", "debugger", platform);
+                        if (arr->size() == 0 && !platform_fallback.empty()) {
+                            arr = m_config->array<std::string>("system", "debugger", platform_fallback);
+                        }
+                    }
+                    if (arr->size() == 0) {
+                        std::stringstream info;
+                        info << "no debugger configured in \"system: [debugger]\"";
+                        sendInfo(info.str());
+                        break;
+                    }
+                    std::vector<std::string> cmd_args;
+                    for (auto &arg: arr->value()) {
+                        cmd_args.push_back(fmt::vformat(arg, nargs));
+                    }
+                    auto cmd = cmd_args[0];
+                    auto args = std::vector<std::string>(cmd_args.begin() + 1, cmd_args.end());
+                    auto child = launchProcess(Process::Debugger, cmd, args);
+                    if (child) {
+                        std::stringstream info;
+                        info << "Debugging " << debug.getModule() << " with " << cmd << " as PID " << child->id();
+                        sendInfo(info.str());
+                    }
+#else
+                    std::stringstream info;
+                    info << "fmt library not available, no support for reading debugger configuration";
+                    sendInfo(info.str());
+#endif
+                    break;
+                }
+                case Debug::PrintState: {
+                    break;
+                }
+                case Debug::ReplayOutput: {
+                    if (modId == m_hubId) {
+                        modId = Process::Manager;
+                    }
+                    const ObservedChild *obs = nullptr;
+                    for (auto &ch: m_observedChildren) {
+                        if (ch.second.moduleId == modId) {
+                            obs = &ch.second;
                             break;
                         }
                     }
-                    guard.unlock();
-                    if (!found) {
-                        std::stringstream str;
-                        str << "Did not find launcher PID to debug module id " << modId << " on " << m_name;
-#ifdef MODULE_THREAD
-                        str << " -> " << modId;
-#endif
-                        sendError(str.str());
-                        break;
+                    if (obs) {
+                        obs->sendOutputToUi();
                     }
-#endif
-                    nargs.push_back(fmt::arg("mpipid", mpipid));
-                }
-                if (auto home = getenv("HOME")) {
-                    nargs.push_back(fmt::arg("home", home));
-                } else {
-                    sendError("HOME environment variable not set");
                     break;
                 }
-                if (auto user = getenv("USER")) {
-                    nargs.push_back(fmt::arg("user", user));
-                } else {
-                    sendError("USER environment variable not set");
+                case Debug::SwitchOutputStreaming: {
+                    if (modId == m_hubId) {
+                        modId = Process::Manager;
+                    }
+                    ObservedChild *obs = nullptr;
+                    for (auto &ch: m_observedChildren) {
+                        if (ch.second.moduleId == modId) {
+                            obs = &ch.second;
+                            break;
+                        }
+                    }
+                    if (obs) {
+                        switch (debug.getSwitchAction()) {
+                        case Debug::SwitchAction::SwitchOn: {
+                            obs->setOutputStreaming(true);
+                            break;
+                        }
+                        case Debug::SwitchAction::SwitchOff: {
+                            obs->setOutputStreaming(false);
+                            break;
+                        }
+                        }
+                    }
                     break;
                 }
+                }
+                break;
+            }
 
-                decltype(m_config->array<std::string>("", "", "")) arr;
-                if (!m_hasUi) {
-                    std::string suffix = "_batch";
-                    arr = m_config->array<std::string>("system", "debugger", platform + suffix);
-                    if (arr->size() == 0 && !platform_fallback.empty()) {
-                        arr = m_config->array<std::string>("system", "debugger", platform_fallback + suffix);
-                    }
+            case message::SETID: {
+                assert(!m_isMaster);
+                const auto &set = msg.as<SetId>();
+                m_hubId = set.getId();
+                m_stateTracker.setId(m_hubId);
+                params.setId(m_hubId);
+                if (!m_inManager) {
+                    message::DefaultSender::init(m_hubId, 0);
                 }
-                if (m_hasUi || arr->size() == 0) {
-                    arr.reset();
-                    arr = m_config->array<std::string>("system", "debugger", platform);
-                    if (arr->size() == 0 && !platform_fallback.empty()) {
-                        arr = m_config->array<std::string>("system", "debugger", platform_fallback);
-                    }
-                }
-                if (arr->size() == 0) {
-                    std::stringstream info;
-                    info << "no debugger configured in \"system: [debugger]\"";
-                    sendInfo(info.str());
-                    break;
-                }
-                std::vector<std::string> cmd_args;
-                for (auto &arg: arr->value()) {
-                    cmd_args.push_back(fmt::vformat(arg, nargs));
-                }
-                auto cmd = cmd_args[0];
-                auto args = std::vector<std::string>(cmd_args.begin() + 1, cmd_args.end());
-                auto child = launchProcess(Process::Debugger, cmd, args);
-                if (child) {
-                    std::stringstream info;
-                    info << "Debugging " << debug.getModule() << " with " << cmd << " as PID " << child->id();
-                    sendInfo(info.str());
-                }
-#else
-                std::stringstream info;
-                info << "fmt library not available, no support for reading debugger configuration";
-                sendInfo(info.str());
-#endif
-                break;
-            }
-            case Debug::PrintState: {
-                break;
-            }
-            case Debug::ReplayOutput: {
-                const ObservedChild *obs = nullptr;
-                for (auto &ch: m_observedChildren) {
-                    if (ch.second.moduleId == modId) {
-                        obs = &ch.second;
-                        break;
-                    }
-                }
-                if (obs) {
-                    obs->sendOutputToUi();
-                }
-                break;
-            }
-            case Debug::SwitchOutputStreaming: {
-                ObservedChild *obs = nullptr;
-                for (auto &ch: m_observedChildren) {
-                    if (ch.second.moduleId == modId) {
-                        obs = &ch.second;
-                        break;
-                    }
-                }
-                if (obs) {
-                    switch (debug.getSwitchAction()) {
-                    case Debug::SwitchAction::SwitchOn: {
-                        obs->setOutputStreaming(true);
-                        break;
-                    }
-                    case Debug::SwitchAction::SwitchOff: {
-                        obs->setOutputStreaming(false);
-                        break;
-                    }
+                make.setId(m_hubId);
+                make.setRank(0);
+                Router::init(message::Identify::SLAVEHUB, m_hubId);
+                CERR << "got hub id " << m_hubId << std::endl;
+                m_dataProxy->setHubId(m_hubId);
+                if (m_managerConnected) {
+                    sendManager(set);
+                    if (!hubReady()) {
+                        return false;
                     }
                 }
                 break;
             }
+
+            case message::QUIT: {
+                const auto &quit = msg.as<Quit>();
+                handlePriv(quit, senderType);
+                break;
             }
-            break;
-        }
 
-        case message::SETID: {
-            assert(!m_isMaster);
-            auto &set = static_cast<const SetId &>(msg);
-            m_hubId = set.getId();
-            m_stateTracker.setId(m_hubId);
-            params.setId(m_hubId);
-            if (!m_inManager) {
-                message::DefaultSender::init(m_hubId, 0);
+            case message::REMOVEHUB: {
+                const auto &rm = msg.as<RemoveHub>();
+                handlePriv(rm);
+                break;
             }
-            make.setId(m_hubId);
-            make.setRank(0);
-            Router::init(message::Identify::SLAVEHUB, m_hubId);
-            CERR << "got hub id " << m_hubId << std::endl;
-            m_dataProxy->setHubId(m_hubId);
-            if (m_managerConnected) {
-                sendManager(set);
+
+            case message::EXECUTE: {
+                const auto &exec = msg.as<Execute>();
+                handlePriv(exec, payload);
+                break;
             }
-            if (m_managerConnected) {
-#if 0
-               auto state = m_stateTracker.getLockedState();
-               for (auto &m: state.messages) {
-                  sendMessage(sock, m);
-               }
-#endif
-                if (!hubReady()) {
-                    return false;
-                }
+
+            case message::EXECUTIONDONE: {
+                const auto &done = msg.as<ExecutionDone>();
+                handlePriv(done);
+                break;
             }
-            break;
+
+            case message::CANCELEXECUTE: {
+                const auto &cancel = msg.as<CancelExecute>();
+                handlePriv(cancel);
+                break;
+            }
+
+            case message::BARRIER: {
+                const auto &barr = msg.as<Barrier>();
+                handlePriv(barr);
+                break;
+            }
+
+            case message::BARRIERREACHED: {
+                const auto &reached = msg.as<BarrierReached>();
+                handlePriv(reached);
+                break;
+            }
+
+            case message::REQUESTTUNNEL: {
+                const auto &tunnel = msg.as<RequestTunnel>();
+                handlePriv(tunnel);
+                break;
+            }
+
+            case message::ADDPORT: {
+                handleQueue();
+                break;
+            }
+            case FILEQUERY: {
+                const auto &query = msg.as<FileQuery>();
+                handlePriv(query, payload);
+                break;
+            }
+            case FILEQUERYRESULT: {
+                const auto &result = msg.as<FileQueryResult>();
+                handlePriv(result, payload);
+                break;
+            }
+            case COVER: {
+                const auto &cover = msg.as<Cover>();
+                handlePriv(cover, payload);
+                break;
+            }
+            case COLORMAP: {
+                const auto &cmap = msg.as<Colormap>();
+                handlePriv(cmap, payload);
+                break;
+            }
+            case REMOVECOLORMAP: {
+                const auto &rcm = msg.as<RemoveColormap>();
+                handlePriv(rcm);
+                break;
+            }
+            case SENDTEXT: {
+                const auto &st = msg.as<SendText>();
+                handlePriv(st, payload);
+                break;
+            }
+            default: {
+                break;
+            }
+            }
         }
 
-        case message::QUIT: {
-            auto &quit = static_cast<const Quit &>(msg);
-            handlePriv(quit, senderType);
-            break;
-        }
-
-        case message::REMOVEHUB: {
-            auto &rm = static_cast<const RemoveHub &>(msg);
-            handlePriv(rm);
-            break;
-        }
-
-        case message::EXECUTE: {
-            auto &exec = static_cast<const Execute &>(msg);
-            handlePriv(exec);
-            break;
-        }
-
-        case message::EXECUTIONDONE: {
-            auto &done = static_cast<const ExecutionDone &>(msg);
-            handlePriv(done);
-            break;
-        }
-
-        case message::CANCELEXECUTE: {
-            auto &cancel = static_cast<const CancelExecute &>(msg);
-            handlePriv(cancel);
-            break;
-        }
-
-        case message::BARRIER: {
-            auto &barr = static_cast<const Barrier &>(msg);
-            handlePriv(barr);
-            break;
-        }
-
-        case message::BARRIERREACHED: {
-            auto &reached = static_cast<const BarrierReached &>(msg);
-            handlePriv(reached);
-            break;
-        }
-
-        case message::REQUESTTUNNEL: {
-            auto &tunnel = static_cast<const RequestTunnel &>(msg);
-            handlePriv(tunnel);
-            break;
-        }
-
-        case message::ADDPORT: {
-            handleQueue();
-            break;
-        }
-        case FILEQUERY: {
-            auto &query = msg.as<FileQuery>();
-            handlePriv(query, payload);
-            break;
-        }
-        case FILEQUERYRESULT: {
-            auto &result = msg.as<FileQueryResult>();
-            handlePriv(result, payload);
-            break;
-        }
-        case COVER: {
-            auto &cover = msg.as<Cover>();
-            handlePriv(cover, payload);
-            break;
-        }
-        default: {
-            break;
-        }
-        }
+        return true;
+    } catch (vistle::exception &e) {
+        CERR << "handleMessage: exception handling " << msg << ": " << e.what() << e.info() << e.where() << std::endl;
+    } catch (std::exception &e) {
+        CERR << "handleMessage: exception handling " << msg << ": " << e.what() << std::endl;
+    } catch (...) {
+        CERR << "handleMessage: unknown exception handling " << msg << std::endl;
     }
-
-    return true;
+    return false;
 }
 
-bool Hub::spawnMirror(int hubId, const std::string &name, int mirroredId)
+bool Hub::spawnMirror(int hubId, const std::string &name, int mirroredId, int blueprintId)
 {
     assert(m_isMaster);
 
     message::Spawn mirror(hubId, name);
     //mirror.setReferrer(spawn.uuid());
     //mirror.setSenderId(m_hubId);
-    mirror.setSpawnId(Id::ModuleBase + m_moduleCount);
+    mirror.setSpawnId(m_moduleCount);
+    m_executePending.insert(m_moduleCount);
     ++m_moduleCount;
     mirror.setMirroringId(mirroredId);
     mirror.setDestId(Id::Broadcast);
@@ -2669,11 +2831,11 @@ bool Hub::spawnMirror(int hubId, const std::string &name, int mirroredId)
     CERR << "doSpawn: sendManager mirror: " << mirror << std::endl;
     sendManager(mirror, hubId);
 
-    cacheModuleValues(mirroredId, mirror.spawnId());
+    cacheModuleValues(blueprintId, mirror.spawnId());
 
-    auto paramNames = m_stateTracker.getParameters(mirroredId);
+    auto paramNames = m_stateTracker.getParameters(blueprintId);
     for (const auto &pn: paramNames) {
-        auto con = message::Connect(mirroredId, pn, mirror.spawnId(), pn);
+        auto con = message::Connect(blueprintId, pn, mirror.spawnId(), pn);
         m_sendAfterSpawn[mirror.spawnId()].emplace_back(con);
     }
 
@@ -2683,7 +2845,7 @@ bool Hub::spawnMirror(int hubId, const std::string &name, int mirroredId)
 bool Hub::handlePriv(const message::LoadWorkflow &load)
 {
     std::cerr << "to load: " << load.pathname() << std::endl;
-    m_uiManager.lockUi(true);
+    auto guard = std::make_shared<std::unique_lock<UiManager>>(m_uiManager);
     auto mods = m_stateTracker.getRunningList();
     for (auto id: mods) {
         message::Kill m(id);
@@ -2691,9 +2853,8 @@ bool Hub::handlePriv(const message::LoadWorkflow &load)
         sendModule(m, id);
     }
     assert(!m_lastModuleQuitAction);
-    auto act = [this, load]() {
+    auto act = [this, load, guard]() {
         bool result = processScript(load.pathname(), true, false);
-        m_uiManager.lockUi(false);
         return result;
     };
     if (m_stateTracker.getNumRunning() == 0) {
@@ -2708,12 +2869,11 @@ bool Hub::handlePriv(const message::LoadWorkflow &load)
 bool Hub::handlePriv(const message::SaveWorkflow &save)
 {
     std::cerr << "to save: " << save.pathname() << std::endl;
-    m_uiManager.lockUi(true);
     std::string cmd = "save(\"";
     cmd += save.pathname();
     cmd += "\")";
+    std::unique_lock lock(m_uiManager);
     bool result = processCommand(cmd);
-    m_uiManager.lockUi(false);
     return result;
 }
 
@@ -2746,9 +2906,14 @@ bool Hub::notifySpawnError(message::Spawn &notify)
 bool Hub::handlePriv(const message::Spawn &spawn)
 {
     std::string moduleName(spawn.getName());
+    auto it = m_moduleReplacements.find(moduleName);
+    if (it != m_moduleReplacements.end()) {
+        moduleName = it->second;
+    }
     bool isCover = moduleName == "COVER";
 
     auto notify = spawn;
+    notify.setName(moduleName.c_str());
     if (spawn.hubId() == m_hubId) {
         if (isCover && m_coverIsManager) {
             notify.setAsPlugin(true);
@@ -2798,9 +2963,12 @@ bool Hub::handlePriv(const message::Spawn &spawn)
     int newId = spawn.spawnId();
     int mirroringId = Id::Invalid;
     if (spawn.spawnId() == Id::Invalid) {
-        newId = Id::ModuleBase + m_moduleCount;
+        newId = m_moduleCount;
+        m_executePending.insert(newId);
         ++m_moduleCount;
         notify.setSpawnId(newId);
+        if (shouldMirror)
+            notify.setMirroringId(newId);
         std::string suffix = "[" + std::to_string(newId) + "]";
 
         session.setCurrentParameterGroup("Workflow", false);
@@ -2872,7 +3040,7 @@ bool Hub::handlePriv(const message::Spawn &spawn)
             if (!hub.hasUi)
                 continue;
 
-            spawnMirror(hubid, spawn.getName(), newId);
+            spawnMirror(hubid, moduleName, newId, newId);
         }
     }
     return true;
@@ -2897,6 +3065,9 @@ bool Hub::handlePriv(const message::SetName &setname)
 template<typename ConnMsg>
 bool Hub::handleConnectOrDisconnect(const ConnMsg &mm)
 {
+    m_executePending.insert(mm.getModuleA());
+    m_executePending.insert(mm.getModuleB());
+
     if (m_isMaster) {
 #if 0
              if (mm.isNotification()) {
@@ -2980,6 +3151,11 @@ bool Hub::cleanQueue(int id)
             if (mm.getModuleA() == id || mm.getModuleB() == id) {
                 continue;
             }
+        } else if (m.type() == message::SETPARAMETER) {
+            auto &mm = m.as<SetParameter>();
+            if (mm.getModule() == id) {
+                continue;
+            }
         }
 
         guard.lock();
@@ -3002,6 +3178,23 @@ bool Hub::handleQueue()
         decltype(m_queue) queue;
         std::swap(queue, m_queue);
         guard.unlock();
+        for (auto &m: queue) {
+            if (m.type() == message::CONNECT) {
+            } else if (m.type() == message::DISCONNECT) {
+            } else if (m.type() == message::SETPARAMETER) {
+                auto &mm = m.as<SetParameter>();
+                if (m_stateTracker.handle(mm, nullptr)) {
+                    again = true;
+                    handlePriv(mm);
+                    //CERR << "handleQueue: CONNECT now: " << mm << std::endl;
+                } else {
+                    guard.lock();
+                    m_queue.push_back(m);
+                    guard.unlock();
+                    //CERR << "handleQueue: CONNECT later: " << mm << std::endl;
+                }
+            }
+        }
         for (auto &m: queue) {
             if (m.type() == message::CONNECT) {
                 auto &mm = m.as<Connect>();
@@ -3027,8 +3220,9 @@ bool Hub::handleQueue()
                     m_queue.push_back(m);
                     guard.unlock();
                 }
+            } else if (m.type() == message::SETPARAMETER) {
             } else {
-                std::cerr << "message other than Connect/Disconnect in queue: " << m << std::endl;
+                std::cerr << "message other than Connect/Disconnect or SetParameter in queue: " << m << std::endl;
                 guard.lock();
                 m_queue.push_back(m);
                 guard.unlock();
@@ -3186,8 +3380,12 @@ bool Hub::editDelayedConnects(int oldModuleId, int newModuleId)
 bool Hub::cacheModuleValues(int oldModuleId, int newModuleId)
 {
     if (!stateTracker().getModuleDisplayName(oldModuleId).empty()) {
-        auto setname = make.message<message::SetName>(newModuleId, stateTracker().getModuleDisplayName(oldModuleId));
-        m_sendAfterSpawn[newModuleId].emplace_back(setname);
+        auto oldDisplayName = stateTracker().getModuleDisplayName(oldModuleId);
+        if (oldDisplayName != stateTracker().getModuleName(oldModuleId)) {
+            auto setname =
+                make.message<message::SetName>(newModuleId, stateTracker().getModuleDisplayName(oldModuleId));
+            m_sendAfterSpawn[newModuleId].emplace_back(setname);
+        }
     }
     if (!copyModuleParams(oldModuleId, newModuleId))
         return false;
@@ -3260,12 +3458,12 @@ void Hub::sendError(const std::string &s, int senderId)
 }
 
 
-std::vector<int> Hub::getSubmoduleIds(int modId, const AvailableModule &av)
+std::set<int> Hub::getSubmoduleIds(int modId, const AvailableModule &av)
 {
-    std::vector<int> retval;
+    std::set<int> retval;
     if (av.isCompound()) {
         for (size_t i = 0; i < av.submodules().size(); i++) {
-            retval.push_back(modId + i + 1);
+            retval.insert(modId + i + 1);
         }
     }
     return retval;
@@ -3330,7 +3528,7 @@ bool Hub::connectToMaster(const std::string &host, unsigned short port)
             break;
         }
         asio::connect(*m_masterSocket, endpoints, ec);
-        if (m_interrupt) {
+        if (s_interrupt) {
             break;
         }
         if (!ec) {
@@ -3413,7 +3611,7 @@ Hub::socket_ptr Hub::connectToVrb(unsigned short port)
     assert(m_isMaster);
 
     socket_ptr sock;
-    if (m_quitting || m_interrupt) {
+    if (m_quitting || s_interrupt) {
         CERR << "refusing to connect to local VRB at port " << port << ": shutting down" << std::endl;
         return sock;
     }
@@ -3427,7 +3625,7 @@ Hub::socket_ptr Hub::connectToVrb(unsigned short port)
         boost::asio::ip::tcp::endpoint endpoint(boost::asio::ip::make_address_v4("127.0.0.1"), port);
         sock = std::make_shared<socket>(m_ioContext);
         sock->connect(endpoint, ec);
-        if (m_interrupt) {
+        if (s_interrupt) {
             sock.reset();
             return sock;
         }
@@ -3544,6 +3742,58 @@ bool Hub::handleVrb(Hub::socket_ptr sock)
     return false;
 }
 
+bool Hub::startManager(bool inCover, const std::string &libsimPath)
+{
+    // start manager on cluster
+    std::string cmd = m_dir->bin() + "vistle_manager";
+    if (inCover) {
+#ifdef VISTLE_USE_MPI
+        cmd = "OpenCOVER.mpi";
+#else
+        cmd = "opencover";
+#endif
+        setenv("VISTLE_PLUGIN", "VistleManager", 1);
+
+        m_coverIsManager = true;
+    }
+
+    std::vector<std::string> args;
+    args.push_back(cmd);
+    if (!m_coverIsManager) {
+        std::string port = std::to_string(this->port());
+        std::string dataport = std::to_string(dataPort());
+        std::string datamgrbase = std::to_string(dataManagerBase());
+
+        args.push_back("--from-vistle");
+        args.push_back(hostname());
+        args.push_back(port);
+        args.push_back(dataport);
+        args.push_back(datamgrbase);
+    }
+
+#ifdef MODULE_THREAD
+    if (!libsimPath.empty()) {
+        CERR << "starting manager in simulation" << std::endl;
+        if (vistle::insitu::libsim::attemptLibSimConnection(libsimPath, args)) {
+            sendInfo("Successfully connected to simulation");
+        } else {
+            CERR << "failed to spawn Vistle manager in the simulation" << std::endl;
+            return false;
+        }
+
+    } else {
+#endif // MODULE_THREAD
+        auto child = launchMpiProcess(Process::Manager, args);
+        if (!child) {
+            CERR << "failed to spawn Vistle manager " << std::endl;
+            return false;
+        }
+#ifdef MODULE_THREAD
+    }
+#endif // MODULE_THREAD
+    return true;
+}
+
 bool Hub::startUi(const std::string &uipath, bool replace)
 {
     std::string port = std::to_string(this->m_masterPort);
@@ -3606,22 +3856,24 @@ bool Hub::processScript()
     if (m_scriptPath.empty())
         return true;
 
+    bool doBarrier = m_barrierAfterLoad;
+
     if (!ends_with(m_scriptPath, ".vsl") && !ends_with(m_scriptPath, ".py")) {
         boost::system::error_code ec;
         if (!filesystem::exists(m_scriptPath, ec)) {
             for (const auto &ext: {".vsl", ".py"}) {
                 if (filesystem::exists(m_scriptPath + ext, ec)) {
-                    auto retval = processScript(m_scriptPath + ext, m_barrierAfterLoad, m_executeModules);
-                    if (retval) {
+                    if (processScript(m_scriptPath + ext, doBarrier, m_executeModules)) {
                         setLoadedFile(m_scriptPath + ext);
                         return true;
                     }
+                    return false;
                 }
             }
         }
     }
 
-    auto retval = processScript(m_scriptPath, m_barrierAfterLoad, m_executeModules);
+    auto retval = processScript(m_scriptPath, doBarrier, m_executeModules);
     if (retval) {
         setLoadedFile(m_scriptPath);
     }
@@ -3630,61 +3882,53 @@ bool Hub::processScript()
 
 bool Hub::processScript(const std::string &filename, bool barrierAfterLoad, bool executeModules)
 {
-    assert(m_uiManager.isLocked());
-#ifdef HAVE_PYTHON
-    if (!m_python) {
-        setStatus("Cannot load " + filename + " - no Python interpreter");
-        return false;
-    }
-    setStatus("Loading " + filename + "...");
     int flags = PythonExecutor::LoadFile;
     if (barrierAfterLoad)
         flags |= PythonExecutor::BarrierAfterLoad;
     if (executeModules)
         flags |= PythonExecutor::ExecuteModules;
     PythonExecutor exec(*m_python, flags, filename);
-    bool interrupt = false;
-    while (!interrupt && !exec.done()) {
-        if (!dispatch()) {
-            CERR << "interrupting script execution of " << filename << std::endl;
-            interrupt = true;
-        }
-    }
-    if (interrupt || exec.state() != PythonExecutor::Success) {
-        setStatus("Loading " + filename + " failed");
-        return false;
-    }
-    setStatus("Loading " + filename + " done");
-    return true;
-#else
-    setStatus("Cannot load " + filename + " - no Python support");
-    return false;
-#endif
+    return invokePython(exec, filename, true);
 }
 
 bool Hub::processCommand(const std::string &command)
 {
+    PythonExecutor exec(*m_python, command);
+    return invokePython(exec, command, false);
+}
+
+bool Hub::invokePython(PythonExecutor &exec, const std::string &arg, bool isFile)
+{
     assert(m_uiManager.isLocked());
+    const std::string verb = isFile ? "load" : "execute";
+    const std::string gerund = isFile ? "Loading" : "Executing";
 #ifdef HAVE_PYTHON
     if (!m_python) {
-        setStatus("Cannot execute: " + command + " - no Python interpreter");
+        setStatus("Cannot " + verb + " " + arg + " - no Python interpreter");
+    }
+    setStatus(gerund + " " + arg + "...");
+    while (!exec.done()) {
+        try {
+            if (!dispatch()) {
+                setStatus("Error occurred during processing of " + arg);
+                stateTracker().cancel();
+            }
+        } catch (const std::exception &e) {
+            setStatus(std::string("Exception during ") + verb + " of " + arg + ": " + e.what());
+            stateTracker().cancel();
+        } catch (...) {
+            setStatus(std::string("Unknown exception during ") + verb + " of " + arg);
+            stateTracker().cancel();
+        }
+    }
+    if (exec.state() != PythonExecutor::Success) {
+        setStatus(gerund + " " + arg + " failed");
         return false;
     }
-    setStatus("Executing " + command + "...");
-    PythonExecutor exec(*m_python, command);
-    bool interrupt = false;
-    while (!interrupt && !exec.done()) {
-        if (!dispatch())
-            interrupt = true;
-    }
-    if (interrupt || exec.state() != PythonExecutor::Success) {
-        setStatus("Executing " + command + " failed");
-        return false;
-    }
-    setStatus("Executing " + command + " done");
+    setStatus(gerund + " " + arg + " done");
     return true;
 #else
-    setStatus("Cannot execute: " + command + " - no Python support");
+    setStatus("Cannot " + verb + " " + filename + " - no Python support");
     return false;
 #endif
 }
@@ -3707,7 +3951,7 @@ bool Hub::handlePriv(const message::Quit &quit, message::Identify::Identity send
             sendManager(quit);
     };
     if (quit.id() == Id::Broadcast) {
-        if (m_verbose >= Verbosity::Normal) {
+        if (m_verbose > Verbosity::Console) {
             CERR << "quit requested by " << senderType << std::endl;
         }
         m_uiManager.requestQuit();
@@ -3775,6 +4019,80 @@ bool Hub::handlePriv(const message::RemoveHub &rm)
     return false;
 }
 
+bool Hub::handlePriv(const message::SendText &st, const buffer *payload)
+{
+    if (m_verbose < Verbosity::Console) {
+        return true;
+    }
+    if (!payload) {
+        CERR << "received SendText without payload" << std::endl;
+        return true;
+    }
+
+    auto pl = message::getPayload<message::SendText::Payload>(*payload);
+    auto text = pl.text;
+    int id = st.senderId();
+    if (message::Id::isModule(id)) {
+        text = "[" + std::to_string(id) + "] " + text;
+    } else if (message::Id::isHub(id)) {
+        text = "Hub " + std::to_string(id) + ": " + text;
+    }
+
+    switch (st.textType()) {
+    case message::SendText::Info:
+        std::cerr << text << std::endl;
+        break;
+    case message::SendText::Warning:
+        std::cerr << text << std::endl;
+        break;
+    case message::SendText::Error:
+        std::cerr << text << std::endl;
+        break;
+    default:
+        break;
+    }
+
+    return true;
+}
+
+bool Hub::handlePriv(const message::SetParameter &param)
+{
+    if (param.destId() == session.id()) {
+        session.handleMessage(param);
+    }
+
+    if (param.destId() == settings.id()) {
+        settings.handleMessage(param);
+    }
+
+    if (param.destId() == params.id()) {
+        params.handleMessage(param);
+    }
+
+    if (Id::isModule(param.destId())) {
+        const std::string name = param.getName();
+        if (name == "_position" || name == "_layer") {
+            // for old workflows
+            int id = param.destId();
+            std::string suffix = "[" + std::to_string(id) + "]";
+            std::string nname = name.substr(1) + suffix;
+            auto nparam = param;
+            nparam.setName(nname);
+            nparam.setDestId(Id::Vistle);
+            session.handleMessage(nparam);
+        }
+
+        m_executePending.insert(param.destId());
+    }
+    if (m_stateTracker.handle(param, nullptr)) {
+        updateLinkedParameters(param);
+    } else {
+        queueMessage(param);
+    }
+
+    return true;
+}
+
 bool Hub::processStartupScripts()
 {
     for (const auto &script: scanStartupScripts()) {
@@ -3785,25 +4103,39 @@ bool Hub::processStartupScripts()
     return true;
 }
 
-bool Hub::handlePriv(const message::Execute &exec)
+bool Hub::handlePriv(const message::Execute &exec, const buffer *payload)
 {
+    using namespace message;
+
     if (!m_isMaster)
         return true;
 
-    auto toSend = make.message<message::Execute>(exec);
+    bool extendUpstream = exec.onlyWithChangedParameters();
+
+    auto toSend = make.message<Execute>(exec);
+    toSend.clearPayload();
+    std::vector<std::string> triggerParams;
+    if (payload && !payload->empty()) {
+        auto execPl = message::getPayload<Execute::Payload>(*payload);
+        triggerParams = execPl.parameters;
+    }
 
     bool onlySources = false;
     bool isCompound = false;
-    std::vector<int> modules{exec.getModule()}; // execute specified module
+    std::set<int> modules{exec.getModule()}; // execute specified module
     if (!Id::isModule(exec.getModule())) {
-        // or all modules that are a source in the dataflow graph
-        onlySources = true;
         modules.clear();
-        for (auto &mod: m_stateTracker.runningMap) {
-            int id = mod.first;
-            if (!Id::isModule(id))
-                continue;
-            modules.push_back(id);
+        if (exec.onlyWithChangedParameters()) {
+            modules = m_executePending;
+        } else {
+            // or all modules that are a source in the dataflow graph
+            onlySources = true;
+            for (auto &mod: m_stateTracker.runningMap) {
+                int id = mod.first;
+                if (!Id::isModule(id))
+                    continue;
+                modules.insert(id);
+            }
         }
     } else {
         const auto &av = getStaticModuleInfo(exec.getModule(), m_stateTracker);
@@ -3812,15 +4144,73 @@ bool Hub::handlePriv(const message::Execute &exec)
             modules = getSubmoduleIds(exec.getModule(), av);
         }
     }
-    auto downstream = m_stateTracker.getDownstreamModules(exec);
+    for (const auto &p: triggerParams) {
+        extendUpstream = true;
+        modules.clear();
+        if (auto trigger = m_stateTracker.getParameter(exec.getModule(), p)) {
+            ParameterSet conn = m_stateTracker.getConnectedParameters(*trigger);
+
+            for (ParameterSet::iterator it = conn.begin(); it != conn.end(); ++it) {
+                const auto p = *it;
+                modules.insert(p->module());
+            }
+        }
+    }
+    if (extendUpstream) {
+        // do not try to execute modules that do not cache input - extend upstream
+        for (std::set<int> checkNow = modules; !checkNow.empty();) {
+            std::set<int> checkNext;
+            for (auto m: checkNow) {
+                if (!Id::isModule(m)) {
+                    continue;
+                }
+                if (m_stateTracker.isCachingInput(m)) {
+                    modules.insert(m);
+                    continue;
+                }
+                // get direct upstream modules, if there are none, execute this module, otherwise add them to the list of modules to check
+                auto us = m_stateTracker.getUpstreamModules(m, "", false);
+                if (us.empty()) {
+                    modules.insert(m);
+                    continue;
+                }
+                for (auto u: us) {
+                    checkNext.insert(u);
+                }
+            }
+            checkNow = checkNext;
+        }
+    }
+    if (Id::isModule(exec.getModule())) {
+        modules.insert(exec.getModule());
+    }
+    std::set<int> downstream;
+    if (Id::isModule(exec.getModule()) || exec.onlyWithChangedParameters()) {
+        for (auto m: modules) {
+            // remove all downstream modules from the list of modules to execute, they will be triggered by the upstream modules
+            auto ds = m_stateTracker.getDownstreamModules(m, "", true, true);
+            for (auto d: ds)
+                modules.erase(d);
+        }
+        for (auto m: modules) {
+            auto ds = m_stateTracker.getDownstreamModules(m, "", true, true);
+            for (auto d: ds)
+                downstream.insert(d);
+        }
+    } else {
+        downstream = m_stateTracker.getDownstreamModules(exec);
+    }
     for (auto id: downstream) {
+        m_executePending.erase(id);
         auto blockDownstream = make.message<message::Execute>(exec);
+        blockDownstream.clearPayload();
         blockDownstream.setWhat(message::Execute::Upstream);
         blockDownstream.setDestId(id);
         blockDownstream.setModule(id);
         sendModule(blockDownstream, id);
     }
     for (auto id: modules) {
+        m_executePending.erase(id);
         bool canExec = true;
         auto inputs = m_stateTracker.portTracker()->getInputPorts(id);
         for (auto &input: inputs) {
@@ -3876,53 +4266,96 @@ bool Hub::handlePriv(const message::CancelExecute &cancel)
     return true;
 }
 
+namespace {
+bool sendBarrierReached(Hub &hub, const message::uuid_t &barrierUuid)
+{
+    auto r = hub.make.message<message::BarrierReached>(barrierUuid);
+    r.setDestId(Id::NextHop);
+    hub.stateTracker().handle(r, nullptr);
+    hub.sendUi(r);
+    hub.sendSlaves(r);
+    hub.sendManager(r);
+    return true;
+}
+} // namespace
+
 bool Hub::handlePriv(const message::Barrier &barrier)
 {
     if (m_verbose >= Verbosity::Manager) {
         CERR << "Barrier request: " << barrier.uuid() << " by " << barrier.senderId() << ": " << barrier.info()
              << std::endl;
     }
+
     assert(!m_barrierActive);
-    assert(m_reachedSet.empty());
-    if (m_stateTracker.getNumRunning() > 0) {
+    if (m_isMaster) {
+        assert(m_reachedSet.empty());
+
+        m_numBarrierParticipants = m_stateTracker.getNumRunning();
+        for (auto &mod: m_stateTracker.runningMap) {
+            if (!Id::isModule(mod.first))
+                continue;
+            auto state = m_stateTracker.getModuleState(mod.first);
+            if (state & StateObserver::Crashed)
+                m_numBarrierParticipants--;
+        }
+        if (m_numBarrierParticipants == 0) {
+            sendBarrierReached(*this, barrier.uuid());
+        } else {
+            m_barrierActive = true;
+            m_barrierUuid = barrier.uuid();
+            message::Buffer buf(barrier);
+            buf.setDestId(Id::NextHop);
+            sendSlaves(buf, true);
+            sendManager(buf);
+        }
+    } else {
         m_barrierActive = true;
         m_barrierUuid = barrier.uuid();
+
         message::Buffer buf(barrier);
         buf.setDestId(Id::NextHop);
-        if (m_isMaster)
-            sendSlaves(buf, true);
-        sendManager(buf);
+        sendManager(barrier);
     }
     return true;
 }
 
 bool Hub::handlePriv(const message::BarrierReached &reached)
 {
-    if (m_verbose >= Verbosity::Modules) {
+    if (m_verbose >= Verbosity::Modules || !m_barrierActive) {
         CERR << "Barrier " << reached.uuid() << " (" << m_stateTracker.barrierInfo(reached.uuid()) << ") reached by "
              << reached.senderId() << " (now " << m_reachedSet.size() << " of " << m_stateTracker.getNumRunning()
              << " modules)" << std::endl;
     }
+
     assert(m_barrierActive);
     assert(m_barrierUuid == reached.uuid());
+
     // message must be received from local manager and each slave
     if (m_isMaster) {
         m_reachedSet.insert(reached.senderId());
-        if (m_reachedSet.size() == m_stateTracker.getNumRunning()) {
+        if (m_reachedSet.size() == m_numBarrierParticipants) {
             m_barrierActive = false;
             m_reachedSet.clear();
-            auto r = make.message<message::BarrierReached>(reached.uuid());
-            r.setDestId(Id::NextHop);
-            m_stateTracker.handle(r, nullptr);
-            sendUi(r);
-            sendSlaves(r);
-            sendManager(r);
+            sendBarrierReached(*this, reached.uuid());
+        } else {
+            if (m_verbose >= Verbosity::Modules) {
+                auto running = m_stateTracker.getRunningList();
+                CERR << "waiting for:";
+                for (auto r: running) {
+                    if (m_reachedSet.find(r) == m_reachedSet.end()) {
+                        std::cerr << " " << r;
+                    }
+                }
+                std::cerr << std::endl;
+            }
         }
     } else {
         if (reached.senderId() == Id::MasterHub) {
             m_barrierActive = false;
             sendUi(reached);
             sendManager(reached);
+        } else {
+            sendMaster(reached);
         }
     }
     return true;
@@ -3946,8 +4379,10 @@ void Hub::handleMirrorConnect(const ConnMsg &conn, std::function<bool(const mess
         return;
     if (portA->getType() == Port::PARAMETER || portB->getType() == Port::PARAMETER) {
         if (const auto param = state.getParameter(modA, portA->getName())) {
-            message::SetParameter setParam(modA, portA->getName(), param);
-            updateLinkedParameters(setParam);
+            if (param->hasValue()) {
+                message::SetParameter setParam(modA, portA->getName(), param);
+                updateLinkedParameters(setParam);
+            }
         }
         return;
     }
@@ -4063,7 +4498,7 @@ bool Hub::handlePriv(const message::ModuleExit &exit)
     }
 
     if (m_barrierActive) {
-        if (m_verbose >= Verbosity::Manager) {
+        if (m_verbose >= Verbosity::Normal) {
             CERR << "module " << id << " exited while barrier active" << std::endl;
         }
         auto r = make.message<message::BarrierReached>(m_barrierUuid);
@@ -4125,7 +4560,32 @@ bool Hub::handlePriv(const message::ModuleExit &exit)
     }
 
     cleanQueue(id);
+    m_executePending.erase(id);
 
+    checkLastModuleQuit();
+
+    return true;
+}
+
+bool Hub::checkLastModuleQuit()
+{
+    if (m_stateTracker.getNumRunning() > 0 || m_numRunningModules == 0) {
+        m_numRunningModules = m_stateTracker.getNumRunning();
+        return false;
+    }
+
+    m_numRunningModules = 0;
+    if (m_lastModuleQuitAction) {
+        CERR << "executing lastModuleQuitAction... " << std::flush;
+        if (m_lastModuleQuitAction()) {
+            std::cerr << "ok";
+        } else {
+            std::cerr << "ERROR";
+        }
+        std::cerr << std::endl;
+        m_lastModuleQuitAction = nullptr;
+    }
+    m_numRunningModules = m_stateTracker.getNumRunning();
     return true;
 }
 
@@ -4236,6 +4696,16 @@ bool Hub::handlePriv(const message::Cover &cover, const buffer *payload)
     return true;
 }
 
+bool Hub::handlePriv(const message::Colormap &cm, const buffer *payload)
+{
+    return true;
+}
+
+bool Hub::handlePriv(const message::RemoveColormap &rmcm)
+{
+    return true;
+}
+
 bool Hub::hasChildProcesses(bool ignoreGui)
 {
     std::lock_guard<std::mutex> guard(m_processMutex);
@@ -4272,6 +4742,12 @@ bool Hub::checkChildProcesses(bool emergency, bool onMainThread)
 
     while (!exited.empty()) {
         auto it = exited.begin();
+        try {
+            it->first->wait();
+        } catch (const std::exception &e) {
+            // probably already waited for together with other processes
+            //CERR << "waiting for process with id " << it->second << " terminated with exception: " << e.what() << std::endl;
+        }
 
         const int id = it->second;
         std::string idstring;
@@ -4337,13 +4813,39 @@ bool Hub::checkChildProcesses(bool emergency, bool onMainThread)
         } else {
             pname = "with id " + idstring + " (PID " + std::to_string(it->first->id()) + ")";
         }
+
         if (!exitOk && it->first->exit_code() != 0) {
+            bool ok = false;
             std::stringstream str;
+#ifdef _WIN32
             str << "process " << pname << " exited with code " << it->first->exit_code();
-            sendError(str.str(), id);
-            if (obs) {
-                str << std::endl;
-                obs->sendOutputToUi(!message::Id::isModule(id));
+#else
+            auto native = it->first->native_exit_code();
+            if (WIFSIGNALED(native)) {
+                int sig = WTERMSIG(native);
+                str << "process " << pname << " killed by signal " << sig;
+            } else if (WIFEXITED(native)) {
+                int ec = WEXITSTATUS(native);
+                str << "process " << pname << " exited with code " << ec;
+                if (ec == 0) {
+                    ok = true;
+                }
+            } else if (WIFSTOPPED(native)) {
+                // should not happen
+                int sig = WSTOPSIG(native);
+                str << "process " << pname << " stopped by signal " << sig;
+                ok = true;
+            } else {
+                str << "process " << pname << " exited abnormally with native code " << native << "/"
+                    << it->first->exit_code();
+            }
+#endif
+            if (!ok) {
+                sendError(str.str(), id);
+                if (obs) {
+                    str << std::endl;
+                    obs->sendOutputToUi(!message::Id::isModule(id));
+                }
             }
         } else {
             if (m_verbose >= Verbosity::Manager) {
@@ -4366,8 +4868,11 @@ bool Hub::checkChildProcesses(bool emergency, bool onMainThread)
 
 void Hub::emergencyQuit()
 {
-    if (m_emergency)
+    if (s_interrupt) {
+        s_interrupt = false;
+    } else if (m_emergency) {
         return;
+    }
 
     CERR << "forced to quit" << std::endl;
     m_emergency = true;
@@ -4447,35 +4952,48 @@ void Hub::spawnModule(const std::string &path, const std::string &name, int spaw
 
 void Hub::updateLinkedParameters(const message::SetParameter &setParam)
 {
+    // only master hub should deal with parameter connections
+    if (!m_isMaster)
+        return;
+
     // the msg should have a referrer if it is in reaction to a connected parameter change
-    if (setParam.referrer()
-            .is_nil()) { //prevents msgs running in circles if e.g.: parameter bounds prevent them from being equal
+    if (!setParam.referrer().is_nil()) {
+        //prevents msgs running in circles if e.g.: parameter bounds prevent them from being equal
+        return;
+    }
 
-        //depends on whether the ui or the module request the parameter change
-        //auto moduleID = message::Id::isModule(setParam.destId()) ? setParam.destId() : setParam.senderId();
-        auto moduleID = setParam.getModule();
-        const auto port = m_stateTracker.portTracker()->findPort(moduleID, setParam.getName());
-        const auto param = m_stateTracker.getParameter(moduleID, setParam.getName());
-        std::shared_ptr<Parameter> appliedParam;
-        if (param) {
-            appliedParam.reset(param->clone());
-            setParam.apply(appliedParam);
-        }
+    if (setParam.rangeType() != Parameter::Value) {
+        // don't force update when parameter becomes e.g. read-only
+        return;
+    }
 
-        if (port && appliedParam) {
-            ParameterSet conn = m_stateTracker.getConnectedParameters(*appliedParam);
 
-            for (ParameterSet::iterator it = conn.begin(); it != conn.end(); ++it) {
-                const auto p = *it;
-                if (p->module() == moduleID && p->getName() == setParam.getName()) {
-                    // don't update parameter which was set originally again
-                    continue;
-                }
-                auto set = make.message<message::SetParameter>(p->module(), p->getName(), appliedParam);
-                set.setDestId(p->module());
-                set.setUuid(setParam.uuid());
-                sendAll(set);
+    //depends on whether the ui or the module request the parameter change
+    //auto moduleID = message::Id::isModule(setParam.destId()) ? setParam.destId() : setParam.senderId();
+    auto moduleID = setParam.getModule();
+    std::string name = setParam.getName();
+    const auto port = m_stateTracker.portTracker()->findPort(moduleID, name);
+    const auto param = m_stateTracker.getParameter(moduleID, name);
+    std::shared_ptr<Parameter> appliedParam;
+    if (param) {
+        appliedParam.reset(param->clone());
+        setParam.apply(appliedParam);
+    }
+
+    if (port && appliedParam) {
+        ParameterSet conn = m_stateTracker.getConnectedParameters(*appliedParam);
+
+        for (ParameterSet::iterator it = conn.begin(); it != conn.end(); ++it) {
+            const auto p = *it;
+            if (p->module() == moduleID && p->getName() == name) {
+                // don't update parameter which was set originally again
+                continue;
             }
+            auto set = make.message<message::SetParameter>(p->module(), p->getName(), appliedParam);
+            set.setDestId(p->module());
+            set.setUuid(setParam.uuid());
+            sendAll(set);
+            m_executePending.insert(p->module());
         }
     }
 }

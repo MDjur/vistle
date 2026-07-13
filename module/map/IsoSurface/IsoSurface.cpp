@@ -17,6 +17,10 @@
 #include <vistle/core/vec.h>
 #include <vistle/alg/objalg.h>
 
+#ifdef ISOSURFACE
+#include <iomanip>
+#endif
+
 #ifdef CUTTINGSURFACE
 #define IsoSurface CuttingSurface
 #else
@@ -98,9 +102,8 @@ IsoSurface::IsoSurface(const std::string &name, int moduleID, mpi::communicator 
 #ifdef CUTTINGSURFACE
     addResultCache(m_gridCache);
 #endif
+    updateModuleInfo();
 }
-
-IsoSurface::~IsoSurface() = default;
 
 bool IsoSurface::changeParameter(const Parameter *param)
 {
@@ -114,6 +117,10 @@ bool IsoSurface::changeParameter(const Parameter *param)
             setReducePolicy(message::ReducePolicy::PerTimestep);
         else
             setReducePolicy(message::ReducePolicy::OverAll);
+
+        bool perValue = m_pointOrValue->getValue() == Value;
+        setParameterReadOnly(m_isovalue, !perValue);
+        setParameterReadOnly(m_isopoint, perValue);
     }
 
     if (param == m_isovalue || param == m_pointOrValue) {
@@ -256,7 +263,7 @@ Object::ptr IsoSurface::createHeightCut(vistle::Object::const_ptr grid, vistle::
         std::string mapFile = m_heightmap->getValue();
         heightField.openImage(mapFile);
 
-        const Scalar *x = &coordsIn->x()[0], *y = &coordsIn->y()[0], *z = &coordsIn->z()[0];
+        const Scalar *x = coordsIn->x().data(), *y = coordsIn->y().data(), *z = coordsIn->z().data();
         Vec<Scalar>::ptr newData(new Vec<Scalar>(coordsIn->getNumVertices()));
         auto heightMappedData = newData->x().data();
 
@@ -299,7 +306,7 @@ std::vector<Object::ptr> IsoSurface::work(vistle::Object::const_ptr grid, vistle
 
 #ifndef CUTTINGSURFACE
     auto minmax = dataS->getMinMax();
-    {
+    if (minmax.first[0] <= minmax.second[0]) {
         std::lock_guard<std::mutex> guard(m_mutex);
         if (minmax.first[0] < m_min)
             m_min = minmax.first[0];
@@ -342,7 +349,7 @@ std::vector<Object::ptr> IsoSurface::work(vistle::Object::const_ptr grid, vistle
     }
     result = cachedResult.grid;
 #endif
-    for (int i = 0; i < mapresult.size(); ++i) {
+    for (unsigned i = 0; i < mapresult.size(); ++i) {
         if (!result || result->isEmpty()) {
             results.push_back(Object::ptr());
             continue;

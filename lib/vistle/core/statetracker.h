@@ -16,12 +16,18 @@
 #include "message.h"
 #include "messages.h"
 #include "availablemodule.h"
+#include "rgba.h"
 
 namespace vistle {
 
 class Parameter;
 typedef std::set<std::shared_ptr<Parameter>> ParameterSet;
 class PortTracker;
+
+namespace message {
+class Colormap;
+class RemoveColormap;
+} // namespace message
 
 class V_COREEXPORT StateObserver {
 public:
@@ -51,6 +57,8 @@ public:
     virtual void newParameter(int moduleId, const std::string &parameterName);
     virtual void parameterValueChanged(int moduleId, const std::string &parameterName);
     virtual void parameterChoicesChanged(int moduleId, const std::string &parameterName);
+    virtual void parameterConfigChanged(int moduleId, const std::string &parameterName,
+                                        Parameter::ConfigurationType configType);
     virtual void deleteParameter(int moduleId, const std::string &parameterName);
 
     virtual void newPort(int moduleId, const std::string &portName);
@@ -64,6 +72,8 @@ public:
                       message::Type refType, const message::uuid_t &refUuid);
     virtual void itemInfo(const std::string &text, message::ItemInfo::InfoType type, int senderId,
                           const std::string &port);
+    virtual void colormap(int moduleId, int source, const std::string &species,
+                          const std::array<vistle::Float, 2> &range, const std::vector<vistle::RGBA> *rgba);
     virtual void portState(vistle::message::ItemInfo::PortState state, int senderId, const std::string &port);
     //! a module sends a status update
     virtual void status(int id, const std::string &text, message::UpdateStatus::Importance importance);
@@ -104,6 +114,7 @@ struct V_COREEXPORT HubData {
     boost::asio::ip::address address;
     bool hasUi = false;
     bool isQuitting = false;
+    message::AddHub::Payload addHubPayload;
 };
 
 class V_COREEXPORT StateTracker {
@@ -125,6 +136,7 @@ public:
     void lock();
     void unlock();
     bool quitting() const;
+    bool cancelling() const;
 
     void setId(int id);
 
@@ -141,8 +153,10 @@ public:
     const HubData &getHubData(int id) const;
     std::string getModuleName(int id) const;
     std::string getModuleDisplayName(int id) const;
+    std::string getModuleCategory(int id) const;
     std::string getModuleDescription(int id) const;
     bool isCompound(int id);
+    bool isCachingInput(int id) const;
 
     int getModuleState(int id) const;
     int getMirrorId(int id) const;
@@ -186,8 +200,8 @@ public:
 
     const std::map<AvailableModule::Key, AvailableModule> &availableModules() const;
 
-    void registerObserver(StateObserver *observer) const;
-    void unregisterObserver(StateObserver *observer) const;
+    bool registerObserver(StateObserver *observer) const;
+    bool unregisterObserver(StateObserver *observer) const;
 
     bool registerRequest(const message::uuid_t &uuid);
     std::shared_ptr<message::Buffer> waitForReply(const message::uuid_t &uuid);
@@ -223,6 +237,24 @@ protected:
 
     typedef std::map<std::string, std::shared_ptr<Parameter>> ParameterMap;
     typedef std::map<int, std::string> ParameterOrder;
+    struct ColorMap {
+        int sourceModule = message::Id::Invalid;
+        std::string species;
+        double min = 0.;
+        double max = 1.;
+        bool blendWithMaterial = false;
+        std::vector<RGBA> rgba;
+    };
+    struct ColorMapKey {
+        int sourceModule;
+        std::string species;
+
+        ColorMapKey(int sourceModule = message::Id::Invalid, const std::string &species = std::string())
+        : sourceModule(sourceModule), species(species)
+        {}
+
+        bool operator<(const ColorMapKey &other) const;
+    };
     struct Module {
         int id;
         int mirrorOfId = message::Id::Invalid;
@@ -238,6 +270,7 @@ protected:
         std::string name;
         ParameterMap parameters;
         ParameterOrder paramOrder;
+        std::map<ColorMapKey, ColorMap> colormaps;
         int height = 0; //< length of shortest path to a sink
         std::string displayName;
         std::string statusText;
@@ -247,6 +280,7 @@ protected:
         message::ObjectReceivePolicy::Policy objectPolicy;
         message::SchedulingPolicy::Schedule schedulingPolicy;
         message::ReducePolicy::Reduce reducePolicy;
+        bool cachingInput = false;
 
         struct InfoKey {
             InfoKey(const std::string &port, message::ItemInfo::InfoType type = message::ItemInfo::Unspecified)
@@ -292,6 +326,7 @@ protected:
 
     void appendModuleState(VistleState &state, const Module &mod) const;
     void appendModuleParameter(VistleState &state, const Module &mod) const;
+    void appendModuleColor(VistleState &state, const Module &mod) const;
     void appendModulePorts(VistleState &state, const Module &mod) const;
     void appendModuleInfo(VistleState &state, const Module &mod) const;
     void appendModuleOutputConnections(VistleState &state, const Module &mod) const;
@@ -311,7 +346,7 @@ protected:
 private:
     void updateStatus();
 
-    bool handlePriv(const message::AddHub &slave);
+    bool handlePriv(const message::AddHub &slave, const buffer &payload);
     bool handlePriv(const message::RemoveHub &slave);
     bool handlePriv(const message::Trace &trace);
     bool handlePriv(const message::Debug &debug);
@@ -330,10 +365,12 @@ private:
     bool handlePriv(const message::Idle &idle);
     bool handlePriv(const message::AddPort &createPort);
     bool handlePriv(const message::RemovePort &destroyPort);
+    bool handlePriv(const message::ChangePortFlags &changePortFlags);
     bool handlePriv(const message::AddParameter &addParam);
     bool handlePriv(const message::RemoveParameter &removeParam);
     bool handlePriv(const message::SetParameter &setParam);
     bool handlePriv(const message::SetParameterChoices &choices, const buffer &payload);
+    bool handlePriv(const message::ConfigureParameter &config);
     bool handlePriv(const message::Kill &kill);
     bool handlePriv(const message::AddObject &addObj);
     bool handlePriv(const message::Barrier &barrier);
@@ -349,6 +386,8 @@ private:
     bool handlePriv(const message::SchedulingPolicy &pol);
     bool handlePriv(const message::RequestTunnel &tunnel);
     bool handlePriv(const message::CloseConnection &close);
+    bool handlePriv(const message::Colormap &colormap, const buffer &payload);
+    bool handlePriv(const message::RemoveColormap &rmcm);
 
     HubData *getModifiableHubData(int id);
 
@@ -357,11 +396,9 @@ private:
 
     std::set<message::uuid_t> m_alreadySeen;
 
-    mutex m_replyMutex;
     std::condition_variable_any m_replyCondition;
     std::map<message::uuid_t, std::shared_ptr<message::Buffer>> m_outstandingReplies;
 
-    mutex m_slaveMutex;
     std::condition_variable_any m_slaveCondition;
 
     message::Type m_traceType;

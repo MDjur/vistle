@@ -2,6 +2,7 @@
 
 #include "GenNormalsVtkm.h"
 #include <vistle/vtkm/convert.h>
+#include <vistle/core/normals.h>
 
 using namespace vistle;
 
@@ -17,8 +18,6 @@ GenNormalsVtkm::GenNormalsVtkm(const std::string &name, int moduleID, mpi::commu
     m_inward = addIntParameter("inward", "flip auto-oriented normals to point inward", false, Parameter::Boolean);
     setParameterReadOnly(m_inward, m_autoOrient->getValue() == 0);
 }
-
-GenNormalsVtkm::~GenNormalsVtkm() = default;
 
 std::string GenNormalsVtkm::getFieldName(int i, bool output) const
 {
@@ -60,10 +59,17 @@ DataBase::ptr GenNormalsVtkm::prepareOutputField(const viskores::cont::DataSet &
 {
     DataBase::Mapping mapping = m_perVertex->getValue() == 0 ? DataBase::Element : DataBase::Vertex;
     if (auto mapped = vtkmGetField(dataset, fieldName, mapping)) {
+        if (auto vec3 = Vec<Scalar, 3>::as(mapped)) {
+            // make Normals
+            auto norm = std::make_shared<Normals>(0, vec3->meta());
+            for (int i = 0; i < 3; ++i)
+                norm->d()->x[i] = vec3->d()->x[i];
+            mapped = norm;
+        }
         updateMeta(mapped);
         if (outputGrid)
             mapped->setGrid(outputGrid);
-        mapped->addAttribute(attribute::Species, "normals");
+        mapped->describe("normals", id());
         return mapped;
     } else {
         sendError("Could not generate normals");

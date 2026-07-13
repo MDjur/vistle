@@ -25,7 +25,7 @@ Particle<S>::Particle(Index id, int rank, Index startId, const Vector3 &pos, boo
 , m_forward(forward)
 , m_x(VI(pos))
 , m_xold(VI(pos))
-, m_v(Vector3(std::numeric_limits<Scalar>::max(), 0, 0))
+, m_v(Vector3(m_global.min_vel, m_global.min_vel, m_global.min_vel))
 // keep large enough so that particle moves initially
 , m_stp(0)
 , m_time(0)
@@ -42,8 +42,9 @@ Particle<S>::Particle(Index id, int rank, Index startId, const Vector3 &pos, boo
     m_scalars.resize(global.numScalars);
     m_integrator.enableCelltree(m_useCelltree);
 
-    if (!global.blocks[timestep].empty())
+    if (!global.blocks[timestep].empty()) {
         m_time = global.blocks[timestep][0]->m_grid->getRealTime();
+    }
 }
 
 template<class S>
@@ -76,25 +77,38 @@ void Particle<S>::enableCelltree(bool value)
 }
 
 template<class S>
-int Particle<S>::searchRank(boost::mpi::communicator mpi_comm)
+void Particle<S>::initiateRankSearch(bool skipSearch)
 {
     assert(!m_tracing);
     assert(!m_currentSegment);
     m_progress = false;
 
-    int rank = -1;
+    m_el = InvalidIndex;
 
-    if (findCell(m_time)) {
+    if (!skipSearch && findCell(m_time)) {
         m_integrator.hInit();
-        rank = mpi_comm.rank();
     }
+}
 
+template<class S>
+int Particle<S>::finishRankSearch(boost::mpi::communicator mpi_comm)
+{
+    int rank = m_el == InvalidIndex ? -1 : mpi_comm.rank();
     rank = boost::mpi::all_reduce(mpi_comm, rank, boost::mpi::maximum<int>());
+
     if (m_rank == -1) {
         m_rank = rank;
     }
 
     return rank;
+}
+
+
+template<class S>
+int Particle<S>::searchRank(boost::mpi::communicator mpi_comm)
+{
+    initiateRankSearch();
+    return finishRankSearch(mpi_comm);
 }
 
 template<class S>
@@ -130,14 +144,15 @@ bool Particle<S>::isMoving()
     }
 
     bool moving = m_v.norm() > m_global.min_vel;
-    if ((m_global.trace_len >= 0 && std::abs(m_dist) > m_global.trace_len) ||
-        (m_global.trace_time >= 0 && std::abs(m_time) > m_global.trace_time) || (m_stp > m_global.max_step) ||
-        !moving) {
-        if (std::abs(m_dist) > m_global.trace_len)
+    bool withinsteps = m_stp < m_global.max_step;
+    bool withindist = std::abs(m_dist) <= m_global.trace_len;
+    bool withintime = std::abs(m_time) <= m_global.trace_time;
+    if (!withinsteps || !withindist || !withintime || !moving) {
+        if (!withindist)
             this->Deactivate(DistanceLimitReached);
-        else if (std::abs(m_time) > m_global.trace_time)
+        else if (!withintime)
             this->Deactivate(TimeLimitReached);
-        else if (m_stp > m_global.max_step)
+        else if (!withinsteps)
             this->Deactivate(StepLimitReached);
         else
             this->Deactivate(NotMoving);
@@ -180,10 +195,12 @@ bool Particle<S>::findCell(double time)
         }
     }
 
+    auto previousBlock = m_block;
+    UpdateBlock(nullptr);
+
     for (auto &block: m_global.blocks[m_timestep]) {
-        if (block.get() == m_block) {
+        if (block.get() == previousBlock) {
             // don't try previous block again
-            UpdateBlock(nullptr);
             continue;
         }
         auto grid = block->getGrid();
@@ -195,7 +212,6 @@ bool Particle<S>::findCell(double time)
                 m_currentSegment->m_id = id();
                 m_currentSegment->m_startStep = m_stp;
                 m_currentSegment->m_num = m_segment;
-                m_currentSegment->m_blockIndex = block->m_grid->getBlock();
                 m_currentSegment->m_scalars.resize(m_global.numScalars);
                 if (m_forward)
                     ++m_segment;
@@ -223,7 +239,7 @@ void Particle<S>::EmitData()
         m_currentSegment->m_steps.push_back(m_stp);
     assert(m_global.numScalars == m_scalars.size());
     assert(m_currentSegment->m_scalars.size() == m_scalars.size());
-    for (int i = 0; i < m_scalars.size(); ++i) {
+    for (unsigned i = 0; i < m_scalars.size(); ++i) {
         m_currentSegment->m_scalars[i].push_back(m_scalars[i]);
     }
     if (m_global.computeStepWidth)
@@ -237,6 +253,9 @@ void Particle<S>::EmitData()
         } else {
             m_currentSegment->m_cellIndex.push_back(m_el);
         }
+    }
+    if (m_global.computeBlockIndex) {
+        m_currentSegment->m_blockIndex.push_back(m_block->m_grid->getBlock());
     }
 }
 
@@ -257,7 +276,7 @@ bool Particle<S>::Step()
     m_v = inter(m_block->m_vx, m_block->m_vy, m_block->m_vz);
     GridInterface::Interpolator otherInter;
     bool haveOtherInter = false;
-    for (int i = 0; i < m_block->m_scal.size(); ++i) {
+    for (unsigned i = 0; i < m_block->m_scal.size(); ++i) {
         if (m_block->m_scalmap[i] == m_block->m_vecmap) {
             m_scalars[i] = inter(m_block->m_scal[i]);
         } else {
@@ -300,13 +319,8 @@ bool Particle<S>::isTracing(bool wait)
     }
 
     auto status = m_progressFuture.wait_for(std::chrono::milliseconds(wait ? 10 : 0));
-#if !defined(__clang__) && defined(__GNUC__) && (__GNUC__ == 4) && (__GNUC_MINOR__ <= 6)
-    if (!status)
-        return true;
-#else
     if (status != std::future_status::ready)
         return true;
-#endif
 
     m_tracing = false;
     m_progress = m_progressFuture.get();
@@ -333,6 +347,9 @@ bool Particle<S>::trace()
         Step();
         traced = true;
     }
+    if (m_currentSegment) {
+        m_currentSegment->simplify(m_global.simplification_error);
+    }
     UpdateBlock(nullptr);
     return traced;
 }
@@ -341,7 +358,6 @@ template<class S>
 void Particle<S>::finishSegment()
 {
     if (m_currentSegment) {
-        m_currentSegment->simplify(m_global.simplification_error);
         m_segments[m_currentSegment->m_num] = m_currentSegment;
         m_currentSegment.reset();
     }
@@ -381,7 +397,7 @@ void Particle<S>::addToOutput()
     if (m_segments.empty())
         return;
 
-    if (m_global.task_type == MovingPoints) {
+    if (m_global.task_type == MovingPoints || m_global.task_type == Pathlines) {
         Scalar prevTime(0);
         Scalar time(0);
         Index timestep = 0;
@@ -392,10 +408,14 @@ void Particle<S>::addToOutput()
             if (seg.m_num < 0) {
                 continue;
             }
+            auto N = seg.m_xhist.size();
+            if (N == 0) {
+                // skip empty segments
+                continue;
+            }
             if (!prevSeg)
                 prevSeg = ent.second;
 
-            auto N = seg.m_xhist.size();
             //std::cerr << "particle " << seg.m_id << ", N=" << N << " steps" << std::endl;
             for (Index i = 0; i < N; ++i) {
                 auto nextTime = seg.m_times[i];
@@ -420,18 +440,68 @@ void Particle<S>::addToOutput()
                         pos = lerp(pos0, pos1, t);
                     }
 
+                    auto addToArray = [this, timestep](auto &field, auto value) {
+                        if (m_global.task_type == MovingPoints) {
+                            field->push_back(value);
+                        } else if (m_global.task_type == Pathlines) {
+                            if (field->size() < (timestep + 1) * m_global.num_particles) {
+                                field->resize((timestep + 1) * m_global.num_particles);
+                            }
+                            auto idx = static_cast<size_t>(timestep) * m_global.num_particles + id();
+                            field->at(idx) = value;
+                        }
+                    };
+
+                    auto addToScalar = [this, timestep](auto &field, auto value) {
+                        if (m_global.task_type == MovingPoints) {
+                            field->x().push_back(value);
+                        } else if (m_global.task_type == Pathlines) {
+                            if (field->getSize() < (timestep + 1) * m_global.num_particles) {
+                                field->setSize((timestep + 1) * m_global.num_particles);
+                            }
+                            auto idx = static_cast<size_t>(timestep) * m_global.num_particles + id();
+                            field->x()[idx] = value;
+                        }
+                    };
+
+                    auto addToVector = [this, timestep](auto &field, auto value) {
+                        if (m_global.task_type == MovingPoints) {
+                            field->x().push_back(value[0]);
+                            field->y().push_back(value[1]);
+                            field->z().push_back(value[2]);
+                        } else if (m_global.task_type == Pathlines) {
+                            if (field->getSize() < (timestep + 1) * m_global.num_particles) {
+                                field->setSize((timestep + 1) * m_global.num_particles);
+                            }
+                            auto idx = static_cast<size_t>(timestep) * m_global.num_particles + id();
+                            field->x()[idx] = value[0];
+                            field->y()[idx] = value[1];
+                            field->z()[idx] = value[2];
+                        }
+                    };
+
                     std::lock_guard<std::mutex> locker(m_global.mutex);
-                    auto points = m_global.points[timestep];
-                    points->x().push_back(pos[0]);
-                    points->y().push_back(pos[1]);
-                    points->z().push_back(pos[2]);
+                    Coords::ptr coords;
+                    Points::ptr points;
+                    Lines::ptr lines;
+                    if (m_global.task_type == MovingPoints) {
+                        points = m_global.points[timestep];
+                        coords = points;
+                    } else {
+                        lines = m_global.lines[timestep];
+                        coords = lines;
+                        for (Index t = 0; t < timestep; ++t) {
+                            auto i = static_cast<size_t>(t) * m_global.num_particles + id();
+                            lines->cl().push_back(i);
+                        }
+                        lines->el().push_back(lines->cl().size());
+                    }
+                    addToVector(coords, pos);
 
                     if (m_global.computeVector) {
                         Vector3 vel = lerp(vel0, vel1, t);
                         auto vout = m_global.vecField[timestep];
-                        vout->x().push_back(vel[0]);
-                        vout->y().push_back(vel[1]);
-                        vout->z().push_back(vel[2]);
+                        addToVector(vout, vel);
                     }
 
                     if (m_global.numScalars > 0) {
@@ -454,7 +524,7 @@ void Particle<S>::addToOutput()
                             const auto &scalars1 = seg.m_scalars[s];
                             const auto &scalars0 = prevSeg->m_scalars[s];
                             Scalar scal = lerp(scalars0[i], scalars1[i], t);
-                            scalars[s]->push_back(scal);
+                            addToArray(scalars[s], scal);
                         }
                     }
 
@@ -462,23 +532,23 @@ void Particle<S>::addToOutput()
                         const auto dist1 = seg.m_dists[i];
                         const auto dist0 = prevSeg->m_dists[prevIdx];
                         Scalar dist = lerp(dist0, dist1, t);
-                        m_global.distField[timestep]->x().push_back(dist);
+                        addToScalar(m_global.distField[timestep], dist);
                     }
 
                     if (m_global.computeStep)
-                        m_global.stepField[timestep]->x().push_back(seg.m_steps[i]);
+                        addToScalar(m_global.stepField[timestep], seg.m_steps[i]);
                     if (m_global.computeTime)
-                        m_global.timeField[timestep]->x().push_back(time);
+                        addToScalar(m_global.timeField[timestep], time);
                     if (m_global.computeStepWidth)
-                        m_global.stepWidthField[timestep]->x().push_back(seg.m_stepWidth[i]);
+                        addToScalar(m_global.stepWidthField[timestep], seg.m_stepWidth[i]);
                     if (m_global.computeId)
-                        m_global.idField[timestep]->x().push_back(m_startId);
+                        addToScalar(m_global.idField[timestep], m_startId);
                     if (m_global.computeStopReason)
-                        m_global.stopReasonField[timestep]->x().push_back(m_stopReason);
+                        addToScalar(m_global.stopReasonField[timestep], m_stopReason);
                     if (m_global.computeCellIndex)
-                        m_global.cellField[timestep]->x().push_back(seg.m_cellIndex[i]);
+                        addToScalar(m_global.cellField[timestep], seg.m_cellIndex[i]);
                     if (m_global.computeBlockIndex)
-                        m_global.blockField[timestep]->x().push_back(seg.m_blockIndex);
+                        addToScalar(m_global.blockField[timestep], seg.m_blockIndex[i]);
 
                     time += m_global.dt_step;
                     ++timestep;
@@ -488,7 +558,22 @@ void Particle<S>::addToOutput()
                 prevIdx = i;
             }
         }
+        // for pathlines, repeat last full pathline instead of removing stopped particles from visualization
+        if (m_global.task_type == Pathlines) {
+            auto lastTimestep = timestep;
+            for (; timestep < m_global.lines.size(); ++timestep) {
+                auto lines = m_global.lines[timestep];
+                for (Index t = 0; t < lastTimestep; ++t) {
+                    auto i = static_cast<size_t>(t) * m_global.num_particles + id();
+                    lines->cl().push_back(i);
+                }
+                lines->el().push_back(lines->cl().size());
+            }
+        }
+    } else if (m_global.task_type == Streaklines) {
+        // TODO
     } else {
+        // streamlines
         Index numPoints = 0;
         for (auto &ent: m_segments) {
             const auto &seg = *ent.second;
@@ -614,7 +699,7 @@ void Particle<S>::addToOutput()
             if (cellIndex)
                 cellIndex->push_back(seg.m_cellIndex[i]);
             if (blockIndex)
-                blockIndex->push_back(seg.m_blockIndex);
+                blockIndex->push_back(seg.m_blockIndex[i]);
         };
 
         for (auto &ent: m_segments) {
@@ -634,6 +719,16 @@ void Particle<S>::addToOutput()
             }
         }
         lines->el().push_back(cl.size());
+    }
+
+    if (m_global.computeTerminals) {
+        auto &p = m_global.termPoints.back();
+        auto &x = p->x(), &y = p->y(), &z = p->z();
+        x.push_back(m_x[0]);
+        y.push_back(m_x[1]);
+        z.push_back(m_x[2]);
+        auto &r = m_global.termReason.back();
+        r->x().push_back(m_stopReason);
     }
 
     //std::cerr << "Tracer: line for particle " << m_id << " of length " << numPoints << std::endl;
@@ -775,11 +870,21 @@ double Segment::interpolationError(Index i0, Index i1, Index i) const
     auto dir = (x1 - x0).normalized();
     auto xi = x0 + dir.dot(x - x0) * dir;
 
+    double err = 0.;
+
+    auto xe = x - xi;
+    for (unsigned c = 0; c < 3; ++c) {
+        auto d = xe[c];
+        double e = std::abs(d) > eps ? 1. : 0.;
+        if (std::abs(x[c]) > eps)
+            e = std::abs(d / x[c]);
+        if (e > err)
+            err = e;
+    }
+
     int maxc = -1;
     dir.maxCoeff(&maxc);
     double t = interpolation_weight<double>(x0[maxc], x1[maxc], xi[maxc]);
-
-    double err = 0.;
 
     if (m_vhist.size() == m_xhist.size()) {
         auto v0 = m_vhist[i0], v1 = m_vhist[i1], v = m_vhist[i];
@@ -794,7 +899,7 @@ double Segment::interpolationError(Index i0, Index i1, Index i) const
             err = e;
     }
 
-    for (int k = 0; k < m_scalars.size(); ++k) {
+    for (unsigned k = 0; k < m_scalars.size(); ++k) {
         if (m_scalars[k].size() != m_xhist.size()) {
             continue;
         }
@@ -819,30 +924,24 @@ void Segment::simplify(double relerr)
 
     Index size = m_xhist.size();
     // nothing to simplify
-    if (size < 2)
+    if (size <= 2)
         return;
 
-    std::vector<Index> use{0}; // all vertices to retain
-    Index noKinks = 0;
-    for (Index i0 = 0, i1 = 0; i0 < size; i0 = i1) {
-        use.push_back(i1);
+    std::vector<Index> use; // all vertices to retain
+    use.push_back(0);
+    for (Index i0 = 0, i1 = 0; i0 < size - 1; i0 = i1) {
         // don't skip vertices where there is a kink
-        Index step = 1;
-        if (noKinks > i0) {
-            step = noKinks - i0;
-        }
-        while (i0 + step < size - 1 && Scalar(1) - cosAngle(i0 + step) < Scalar(relerr * 0.1)) {
-            ++step;
-            noKinks = i0 + step;
+        Index noKinks = 1;
+        while (i0 + noKinks < size - 1 && Scalar(1) - cosAngle(i0 + noKinks) < Scalar(relerr * 0.1)) {
+            ++noKinks;
         }
 
         // skip all vertices where interpolation works well
-        i1 = i0 + step;
-        assert(i1 <= size);
+        Index step = noKinks;
         while (step > 1) {
             bool canSkip = true;
-            for (Index i = i0 + 1; i < i1; ++i) {
-                if (interpolationError(i0, i1, i) > relerr) {
+            for (Index i = i0 + 1; i < i0 + step; ++i) {
+                if (interpolationError(i0, i0 + step, i) > relerr) {
                     canSkip = false;
                     break;
                 }
@@ -850,27 +949,29 @@ void Segment::simplify(double relerr)
             if (canSkip)
                 break;
             step = (step + 1) / 2;
-            i1 = i0 + step;
-            assert(i1 <= size);
         }
+        i1 = i0 + step;
+        assert(i1 < size);
         assert(i1 > use.back());
+        use.push_back(i1);
     }
+
     assert(use.back() <= size - 1);
     if (use.back() != size - 1)
         use.emplace_back(size - 1);
 
     if (use.size() != size) {
-        //std::cerr << "reducing from " << size << " to " << use.size() << std::endl;
         skipVector(m_xhist, use);
         skipVector(m_vhist, use);
         skipVector(m_stepWidth, use);
-        for (int i = 0; i < m_scalars.size(); ++i) {
+        for (unsigned i = 0; i < m_scalars.size(); ++i) {
             skipVector(m_scalars[i], use);
         }
         skipVector(m_steps, use);
         skipVector(m_times, use);
         skipVector(m_dists, use);
         skipVector(m_cellIndex, use);
+        skipVector(m_blockIndex, use);
     }
 }
 

@@ -15,6 +15,8 @@ set(gui_SOURCES
     connection.cpp
     module.cpp
     dataflownetwork.cpp
+    errorindicator.cpp
+    colormap.cpp
     port.cpp
     vistleobserver.cpp
     parameters.cpp
@@ -39,6 +41,8 @@ set(gui_HEADERS
     moduleview.h
     parameters.h
     parameterconnectionwidgets.h
+    errorindicator.h
+    colormap.h
     port.h
     uicontroller.h
     vistleconsole.h
@@ -90,9 +94,9 @@ target_link_libraries(
             vistle_propertybrowser
             vistle_remotefiledialog)
 
-if(Python_FOUND)
+if(Python3_FOUND)
     target_compile_definitions(vistle_gui PRIVATE -DHAVE_PYTHON)
-    target_link_libraries(vistle_gui PRIVATE Python::Python vistle_python)
+    target_link_libraries(vistle_gui PRIVATE Python3::Python vistle_python)
 endif()
 
 if(APPLE)

@@ -1,5 +1,14 @@
 [net]
 controlport = 31093
+num_direct_connections = 0
+connection_timeout = 10.0
+async_send = true
+
+
+[logfile]
+#unix = "/var/tmp/{user}/vistle/{host}_{port}_{id}_{name}.txt"
+#unix = "/var/tmp/{user}/vistle/{id}_{name}.txt"
+#unix = "{tmpdir}/{user}/vistle/{id}_{name}.txt"
 
 [mpirun]
 unix = "spawn_vistle.sh"

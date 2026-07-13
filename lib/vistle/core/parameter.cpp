@@ -20,7 +20,8 @@ Parameter::Parameter(int moduleId, const std::string &n, Parameter::Type type, P
 {}
 
 Parameter::Parameter(const Parameter &other)
-: m_choices(other.m_choices)
+: m_hasValue(other.m_hasValue)
+, m_choices(other.m_choices)
 , m_module(other.m_module)
 , m_name(other.m_name)
 , m_description(other.m_description)
@@ -30,6 +31,11 @@ Parameter::Parameter(const Parameter &other)
 
 Parameter::~Parameter()
 {}
+
+bool Parameter::hasValue() const
+{
+    return m_hasValue;
+}
 
 void Parameter::setDescription(const std::string &d)
 {
@@ -60,6 +66,19 @@ Parameter::Type Parameter::type() const
 void Parameter::setPresentation(Parameter::Presentation pres)
 {
     m_presentation = pres;
+}
+
+int Parameter::configuration(ConfigurationType type, int defaultValue) const
+{
+    auto it = m_configuration.find(type);
+    if (it == m_configuration.end())
+        return defaultValue;
+    return it->second;
+}
+
+void Parameter::setConfiguration(ConfigurationType type, int value)
+{
+    m_configuration[type] = value;
 }
 
 Parameter::Presentation Parameter::presentation() const

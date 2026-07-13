@@ -31,7 +31,6 @@ class Tracer: public vistle::Module {
 public:
     static const int NumPorts = 3;
     Tracer(const std::string &name, int moduleID, mpi::communicator comm);
-    ~Tracer();
 
     typedef std::map<std::string, std::string> AttributeMap;
 
@@ -40,12 +39,14 @@ private:
     bool prepare() override;
     bool reduce(int timestep) override;
     bool changeParameter(const vistle::Parameter *param) override;
+    void updateInfo();
 
     std::vector<std::vector<vistle::Object::const_ptr>> grid_in;
     std::vector<std::vector<std::future<vistle::Celltree3::const_ptr>>> celltree;
     std::vector<std::vector<vistle::Vec<vistle::Scalar, 3>::const_ptr>> data_in0;
     std::vector<std::vector<vistle::DataBase::const_ptr>> data_in[NumPorts];
     int data_dim[NumPorts];
+    std::vector<double> m_realtimes;
 
     std::vector<AttributeMap> m_gridAttr, m_dataAttr[NumPorts];
     std::vector<vistle::Meta> m_gridTime, m_dataTime[NumPorts];
@@ -53,13 +54,18 @@ private:
     vistle::Port *m_inPort[NumPorts];
     vistle::Port *m_outPort[NumPorts];
     vistle::Port *m_addPort[NumAddPorts];
+    vistle::Port *m_termPort = nullptr;
     vistle::IntParameter *m_addField[NumAddPorts];
-    vistle::IntParameter *m_taskType;
-    vistle::IntParameter *m_maxStartpoints, *m_numStartpoints;
-    vistle::IntParameter *m_useCelltree;
+    vistle::IntParameter *m_taskType = nullptr;
+    vistle::IntParameter *m_maxStartpoints = nullptr, *m_numStartpoints = nullptr;
+    vistle::IntParameter *m_useCelltree = nullptr;
     vistle::IntParameter *m_particlePlacement = nullptr;
     vistle::FloatParameter *m_simplificationError = nullptr;
+    vistle::FloatParameter *m_dtStep = nullptr;
     vistle::IntParameter *m_verbose = nullptr;
+    vistle::IntParameter *m_traceDirection = nullptr;
+    vistle::IntParameter *m_startStyle = nullptr;
+    vistle::VectorParameter *m_direction = nullptr;
 
     bool m_haveTimeSteps = false;
     void addDescription(int kind, const std::string &name, const std::string &description);
@@ -88,6 +94,7 @@ private:
     TraceType task_type;
     IntegrationMethod int_mode;
     bool use_celltree;
+    int num_particles = 0;
 
     double simplification_error = 0.;
     double errtolrel, errtolabs;
@@ -111,6 +118,7 @@ private:
     bool computeStepWidth = false;
     bool computeCellIndex = false;
     bool computeBlockIndex = false;
+    bool computeTerminals = false;
 
     std::vector<vistle::Points::ptr> points; // points objects for each timestep (MovingPoints)
     std::vector<vistle::Lines::ptr> lines; // lines objects for each timestep (other modes)
@@ -120,6 +128,8 @@ private:
     std::vector<vistle::Vec<vistle::Index>::ptr> idField, stepField, stopReasonField;
     std::vector<vistle::Vec<vistle::Index>::ptr> blockField, cellField;
     std::vector<vistle::Vec<vistle::Scalar>::ptr> timeField, distField, stepWidthField;
+    std::vector<vistle::Points::ptr> termPoints; // points where particles terminate
+    std::vector<vistle::Vec<vistle::Index>::ptr> termReason; // reasons why particles terminate
     int numScalars = 0;
     std::mutex mutex;
 

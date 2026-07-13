@@ -43,7 +43,6 @@ public:
 
     VtkmModule(const std::string &name, int moduleID, mpi::communicator comm, int numPorts = 1,
                MappedDataHandling mode = MappedDataHandling::Require);
-    ~VtkmModule();
 
 protected:
     const int m_numPorts;
@@ -115,6 +114,9 @@ protected:
 
 private:
     vistle::IntParameter *m_printObjectInfo = nullptr;
+
+    bool tryToExecuteFilter(const std::unique_ptr<viskores::filter::Filter> &filter,
+                            const viskores::cont::DataSet &inputDataset, viskores::cont::DataSet &outputDataset) const;
 };
 } // namespace vistle
 #endif

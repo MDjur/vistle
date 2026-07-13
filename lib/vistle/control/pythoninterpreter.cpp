@@ -64,6 +64,7 @@ PythonInterpreter::~PythonInterpreter()
 {
     m_py_release.reset();
     m_module.reset();
+    m_access.reset();
     m_interpreter.reset();
 }
 
@@ -74,8 +75,9 @@ bool PythonInterpreter::error() const
 
 bool PythonInterpreter::quitting() const
 {
+    pybind11::gil_scoped_release release;
     std::lock_guard stateLocker(*m_access);
-    return m_access->state().quitting();
+    return m_access->state().quitting() || m_access->state().cancelling();
 }
 
 PythonExecutor::PythonExecutor(PythonInterpreter &inter, const std::string &command)
@@ -114,6 +116,11 @@ void PythonExecutor::run()
         if (ok && (m_flags & ExecuteModules)) {
             if (!m_interpreter.quitting()) {
                 ok = m_interpreter.executeCommand("compute()");
+            }
+        }
+        if (ok && (m_flags & BarrierAfterLoad)) {
+            if (!m_interpreter.quitting()) {
+                ok = m_interpreter.executeCommand("barrier(\"after execute, automatic\")");
             }
         }
     }
