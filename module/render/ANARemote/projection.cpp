@@ -30,6 +30,7 @@ void transformDepthFromWorldToGL(const float *world, float *gl, vec3 eye, vec3 d
         for (int x = 0; x < width; ++x) {
             size_t index = x + size_t(width) * y;
             float t = world[index];
+
             if (std::isfinite(t)) {
                 float screen_x = vistle::lerp(imageRegion.min[0], imageRegion.max[0], x / (float)width);
 

@@ -574,7 +574,7 @@ bool RhrClient::init()
     reprojMode->append("Points (adaptive with neighbors)");
     reprojMode->append("Mesh");
     reprojMode->append("Mesh with holes");
-    reprojMode->append("Disable & adapt viewer");
+    reprojMode->append("Disable and adapt viewer");
     reprojMode->setCallback([this](int choice) {
         if (choice > MultiChannelDrawer::ReprojectMeshWithHoles) {
             choice = MultiChannelDrawer::AsIs;
@@ -667,9 +667,9 @@ void RhrClient::addObject(const opencover::RenderObject *baseObj, osg::Group *pa
     config >> method >> address >> portString;
     unsigned short port = 0;
     int moduleId = 0;
-    if (portString[0] == ':') {
+    if (!portString.empty() && portString[0] == ':') {
         std::stringstream(portString.substr(1)) >> moduleId;
-    } else {
+    } else if (!portString.empty()) {
         std::stringstream(portString) >> port;
     }
 
@@ -996,7 +996,7 @@ void RhrClient::expandBoundingSphere(osg::BoundingSphere &bs)
 
         auto dt = cover->currentTime() - start;
         if (dt > 1.) {
-            //CERR << "re-using previous bounding sphere after waiting for " << dt << " seconds" << std::endl;
+            //CERR << "reusing previous bounding sphere after waiting for " << dt << " seconds" << std::endl;
             for (auto &r: remotes)
                 bs.expandBy(r->getBounds());
             break;
@@ -1074,12 +1074,12 @@ void RhrClient::message(int toWhom, int type, int len, const void *msg)
 
 bool RhrClient::updateViewer()
 {
-    CERR << "updating viewer matrix" << std::endl;
     auto it = m_remotes.begin();
     if (it != m_remotes.end()) {
         const auto &m = it->second->getHeadMat();
         if (VRViewer::instance()->getViewerMat() != m) {
             VRViewer::instance()->updateViewerMat(m);
+            CERR << "updating viewer matrix" << std::endl;
             return true;
         }
     }
@@ -1290,12 +1290,17 @@ bool RhrClient::sendMessage(const vistle::message::Buffer &msg, const vistle::bu
 void RhrClient::updateStatus(const string &serverKey)
 {
     auto it = m_remotes.find(serverKey);
+    if (it == m_remotes.end())
+        return;
     auto name = it->second->name();
     auto text = it->second->status();
     auto stat = name + ": " + text;
     stat = coVRMSController::instance()->syncString(stat);
-    if (m_remoteStatus[serverKey]->text() != stat)
-        m_remoteStatus[serverKey]->setText(stat);
+    auto labelIt = m_remoteStatus.find(serverKey);
+    if (labelIt == m_remoteStatus.end())
+        return;
+    if (labelIt->second->text() != stat)
+        labelIt->second->setText(stat);
 }
 
 COVERPLUGIN(RhrClient)

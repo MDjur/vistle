@@ -4,6 +4,7 @@
 #include <sstream>
 #include <iomanip>
 #include <iostream>
+#include <condition_variable>
 
 #include <VistlePluginUtil/VistleRenderObject.h>
 
@@ -119,8 +120,8 @@ RemoteConnection::~RemoteConnection()
         NOTIFY_INFO << "disconnected from server" << std::endl;
     }
 
-    while (!m_runningTasks.empty())
-        usleep(1000);
+    std::unique_lock<std::mutex> lock(*m_taskMutex);
+    m_taskFinished.wait(lock, [this]() { return m_runningTasks.empty(); });
 }
 
 void RemoteConnection::init()
@@ -1176,7 +1177,9 @@ void RemoteConnection::enqueueTask(std::shared_ptr<DecodeTask> task)
         std::lock_guard<std::mutex> locker(*m_taskMutex);
         m_finishedTasks.emplace_back(task);
         m_runningTasks.erase(task);
-        //CERR << "FIN: #running=" << m_runningTasks.size() << ", #fin=" << m_finishedTasks.size() << std::endl;
+        if (m_runningTasks.empty()) {
+            m_taskFinished.notify_all();
+        }
         return ok;
     });
 }
@@ -1261,9 +1264,9 @@ bool RemoteConnection::updateTileQueue()
 
         auto msg = dt->msg;
         if (frameDone && waitForFrame) {
-            finishFrame(*msg);
-            assert(!m_waitForFrame);
-            return true;
+            if (finishFrame(*msg)) {
+                return true;
+            }
         }
 
         locker.lock();
@@ -1314,10 +1317,18 @@ bool RemoteConnection::updateTileQueue()
     return false;
 }
 
-void RemoteConnection::finishFrame(const RemoteRenderMessage &msg)
+bool RemoteConnection::finishFrame(const RemoteRenderMessage &msg)
 {
     {
         std::lock_guard<std::mutex> locker(*m_taskMutex);
+
+        if (m_waitForFrame == false || m_queuedTiles != 0)
+            return false;
+        if (!m_runningTasks.empty())
+            return false;
+        if (!m_finishedTasks.empty())
+            return false;
+
         m_frameReady = true;
         m_waitForFrame = false;
         m_newHead = m_receivingHead;
@@ -1369,6 +1380,8 @@ void RemoteConnection::finishFrame(const RemoteRenderMessage &msg)
     }
     m_lastFrameTime = frametime;
     m_remoteSkippedPerFrame = 0;
+
+    return true;
 }
 
 

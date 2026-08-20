@@ -84,6 +84,7 @@ public:
     void statusFunc(ANARIDevice device, ANARIObject source, ANARIDataType sourceType, ANARIStatusSeverity severity,
                     ANARIStatusCode code, const char *message) const;
 
+    anari::Library m_library = nullptr;
     anari::Device m_wrapperDevice = nullptr;
     anari::Device m_nestedDevice = nullptr;
     anari::Device m_device = nullptr; // device to send commands to: m_wrapperDevice for debug, m_nestedDevice otherwise
@@ -330,6 +331,11 @@ void Anari::unloadAnari()
     }
 
     m_device = nullptr;
+
+    if (m_library) {
+        anari::unloadLibrary(m_library);
+        m_library = nullptr;
+    }
 }
 
 anari::Device Anari::recreate(anari::Device dev)
@@ -412,9 +418,12 @@ bool Anari::changeParameter(const Parameter *p)
                 }
                 auto rt = getRendererTypes(lib, nested);
                 setParameterChoices(m_rendererParam, rt);
-                anari::unloadLibrary(lib);
             } else {
                 sendError("failed to load library %s", libname.c_str());
+            }
+            if (m_library && lib != m_library) {
+                anari::unloadLibrary(m_library);
+                m_library = lib;
             }
         }
 
@@ -623,9 +632,21 @@ bool Anari::render()
         glm::box2 imgRegion;
         offaxisStereoCameraFromTransform(proj.inverse(), mv.inverse(), eye, dir, up, fovy, aspect, imgRegion);
 
+        const glm::vec3 nearPos = glm::unprojectNDC(proj.inverse(), mv.inverse(), glm::vec3(0.f, 0.f, -1.f));
+        float nearPlane = (nearPos - eye).dot(dir);
+        if (!std::isfinite(nearPlane) || nearPlane <= 0.f)
+            nearPlane = 1e-4f;
+
+        const glm::vec3 farPos = glm::unprojectNDC(proj.inverse(), mv.inverse(), glm::vec3(0.f, 0.f, 1.f));
+        float farPlane = (farPos - eye).dot(dir);
+        if (!std::isfinite(farPlane) || farPlane <= nearPlane)
+            farPlane = nearPlane + 1.f;
+
         auto &camera = m_cameras[i];
         anariSetParameter(m_device, camera, "fovy", ANARI_FLOAT32, &fovy);
         anariSetParameter(m_device, camera, "aspect", ANARI_FLOAT32, &aspect);
+        anariSetParameter(m_device, camera, "near", ANARI_FLOAT32, &nearPlane);
+        anariSetParameter(m_device, camera, "far", ANARI_FLOAT32, &farPlane);
         anariSetParameter(m_device, camera, "position", ANARI_FLOAT32_VEC3, &eye[0]);
         anariSetParameter(m_device, camera, "direction", ANARI_FLOAT32_VEC3, &dir[0]);
         anariSetParameter(m_device, camera, "up", ANARI_FLOAT32_VEC3, &up[0]);
@@ -656,12 +677,14 @@ bool Anari::render()
             float *depth = m_renderManager.depth(i);
             auto mv = m_renderManager.getModelViewMat(i);
             auto proj = m_renderManager.getProjMat(i);
+
             glm::vec3 eye, dir, up;
             float fovy, aspect;
             glm::box2 imgRegion;
-            offaxisStereoCameraFromTransform(proj.inverse(), mv.inverse(), eye, dir, up, fovy, aspect, imgRegion);
-            transformDepthFromWorldToGL(mappedDepth.data, depth, eye, dir, up, fovy, aspect, imgRegion, mv, proj,
-                                        mappedDepth.width, mappedDepth.height);
+            glm::offaxisStereoCameraFromTransform(proj.inverse(), mv.inverse(), eye, dir, up, fovy, aspect, imgRegion);
+            glm::transformDepthFromWorldToGL(mappedDepth.data, depth, eye, dir, up, fovy, aspect, imgRegion, mv, proj,
+                                             mappedDepth.width, mappedDepth.height);
+
             m_renderManager.compositeCurrentView(reinterpret_cast<const unsigned char *>(mappedCol.data), depth,
                                                  viewport, m_timestep, false);
         }

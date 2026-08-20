@@ -494,8 +494,7 @@ bool GeoGoldAscii::readPartConn(FILE *in, EnPart &actPart)
             std::cerr << std::endl;
         }
 
-        sprintf(buf, " -> found %d fully degenerated cells in part %d", degCells, partNo);
-        ens->sendInfo("%s", buf);
+        ens->sendInfo(" -> found %d fully degenerated cells in part %d", degCells, partNo);
     }
     return true;
 }
@@ -605,7 +604,7 @@ bool GeoGoldAscii::parseForParts()
             // add element info to the part
             // we set the number of 2/3D elements to 1 if
             // we find the corresponding element type that's suuficient to mark
-            // the dimension of the cuurent part. The real numbers will be set
+            // the dimension of the current part. The real numbers will be set
             // during the read phase
             if (elem.getDim() == EnElement::D2) {
                 nElem2D += numElements;

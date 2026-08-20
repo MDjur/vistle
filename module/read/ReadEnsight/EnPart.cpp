@@ -311,7 +311,7 @@ size_t EnPart::getTotNumEle3d() const
 }
 
 size_t EnPart::getTotNumCorners2d()
-    const // doesnt work with nsided since that element type doesnt have a specific number of corners
+    const // does not work with nsided since that element type does not have a specific number of corners
 {
     size_t ret = 0, anz = 0, nc = 0;
     auto it(numList2d_.begin());
@@ -327,7 +327,7 @@ size_t EnPart::getTotNumCorners2d()
 }
 
 size_t EnPart::getTotNumCorners3d()
-    const // doesnt work with nfaced since that element type doesnt have a specific number of corners
+    const // does not work with nfaced since that element type does not have a specific number of corners
 {
     size_t ret = 0, anz = 0, nc = 0;
     auto it(numList3d_.begin());
@@ -398,7 +398,7 @@ std::string EnPart::partInfoString(int ref) const
 
     // ref No.
     char nStr[32];
-    sprintf(nStr, "%6d", ref);
+    snprintf(nStr, sizeof(nStr), "%6d", ref);
     infoStr += nStr;
 
     infoStr += sepr;
@@ -406,7 +406,7 @@ std::string EnPart::partInfoString(int ref) const
     size_t nTot(0);
     for (auto j = 0; j < elementList_.size(); ++j)
         nTot += numList_[j];
-    sprintf(nStr, "%8zu", nTot);
+    snprintf(nStr, sizeof(nStr), "%8zu", nTot);
     infoStr += nStr;
 
     infoStr += sep;
