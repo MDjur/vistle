@@ -10,9 +10,9 @@ set(HEADERS VSGRenderer.h VSGRenderObject.h VSGTimestepHandler.h ${utils_header}
 
 add_module(VsgRenderer "VulkanSceneGraph remote renderer" ${SOURCE} ${HEADERS})
 
-target_link_libraries(VsgRenderer vsg::vsg vistle_module vistle_renderer vistle_rhr)
+target_link_libraries(VsgRenderer PRIVATE vsg::vsg vistle_module vistle_renderer vistle_rhr)
 
 if(vsgXchange_FOUND)
     target_compile_definitions(VsgRenderer PRIVATE vsgXchange_FOUND)
-    target_link_libraries(VsgRenderer vsgXchange::vsgXchange)
+    target_link_libraries(VsgRenderer PRIVATE vsgXchange::vsgXchange)
 endif()
