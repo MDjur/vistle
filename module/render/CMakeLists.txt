@@ -13,7 +13,6 @@ vistle_find_package(
     osgSim
     osgFX)
 
-add_subdirectory(OsgRenderer)
 add_subdirectory(VsgRenderer)
 add_subdirectory(BlackHole)
 add_subdirectory(BlenderRenderer)
