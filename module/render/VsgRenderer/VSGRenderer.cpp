@@ -160,7 +160,7 @@ VSGRenderer::VSGRenderer(const std::string &name, int moduleID, mpi::communicato
             requestedLayers.push_back("VK_LAYER_LUNARG_api_dump");
     }
 
-    vsg::Names validatedNames = vsg::validateInstancelayerNames(requestedLayers);
+    vsg::Names validatedNames = vsg::validateInstanceLayerNames(requestedLayers);
     auto instance = vsg::Instance::create(instanceExtensions, validatedNames, vulkanVersion);
     /* auto [physicalDevice, queueFamily] = instance->getPhysicalDeviceAndQueueFamily(VK_QUEUE_GRAPHICS_BIT); */
     /* auto physicalDevice = instance->getPhysicalDevice(VK_QUEUE_GRAPHICS_BIT); */
